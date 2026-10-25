@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # visend - send files and text to yourself via Telegram.
-# visend is a fast cross-platform tool way to send anything to telegram.
+# visend is a fast cross-platform tool to send anything to Telegram.
 #
 # Author:  vishota
 # Repo:    https://github.com/vishota/visend
@@ -25,11 +25,12 @@ TG_API="${VISEND_TELEGRAM_API_BASE:-https://api.telegram.org}"
 ASSUME_YES=0
 FORCE_AS_TEXT=0
 OPT_NAME=""
-TMPFILES=""
+TMPFILES=()
 
 cleanup() {
   local f
-  for f in $TMPFILES; do rm -f "$f" 2>/dev/null; done
+  # ${arr[@]+"..."} guards bash 3.2 + `set -u` against empty arrays.
+  for f in ${TMPFILES[@]+"${TMPFILES[@]}"}; do rm -f "$f" 2>/dev/null; done
 }
 trap cleanup EXIT
 
@@ -39,7 +40,7 @@ die() {
 }
 
 warn() {
-  echo "Warning: $*"
+  echo "Warning: $*" >&2
 }
 
 out() {
@@ -49,14 +50,16 @@ out() {
 new_tmp() {
   local f
   f=$(mktemp "${TMPDIR:-/tmp}/visend.XXXXXX") || die "cannot create a temp file"
-  TMPFILES="$TMPFILES $f"
+  TMPFILES+=("$f")
   printf '%s' "$f"
 }
 
 # ---------------------------------------------------------------- config ---
 
 json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+  # Escape backslash, quote and the common control characters; a raw
+  # newline/tab inside a JSON string would make the payload invalid.
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g; s/\r/\\r/g; s/\t/\\t/g'
 }
 
 # config_get KEY [default] - reads a string field
@@ -83,12 +86,6 @@ SERVER_URL="$(config_get server_url)"
 SERVER_TOKEN="$(config_get server_token)"
 SERVER_REFRESH_TOKEN="$(config_get server_refresh_token)"
 SERVER_URL="${SERVER_URL:-$DEFAULT_SERVER_URL}"
-
-# Last 4 chars without negative offsets (bash 3.2 on macOS compatibility).
-tail4() {
-  local s="$1"
-  printf '%s' "$s" | tail -c 4
-}
 
 save_config() {
   # Rebuilds the whole file from MODE/BOT_TOKEN/USER_ID/SERVER_URL/SERVER_TOKEN.
@@ -197,13 +194,21 @@ ask_user_id() {
 # ------------------------------------------------------------------ net ---
 
 urlencode() {
-  local s="$1" out="" c i hex
-  for ((i = 0; i < ${#s}; i++)); do
-    c="${s:$i:1}"
-    case "$c" in
-      [a-zA-Z0-9.~_-]) out+="$c" ;;
-      *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+  # Byte-wise (od -tu1): a codepoint-wise loop would encode a multi-byte
+  # UTF-8 char as ONE percent escape with >2 hex digits (invalid).
+  local s="$1" out="" b
+  for b in $(printf '%s' "$s" | od -An -tu1 | tr -s ' \n' ' '); do
+    case "$b" in
+      *[!0-9]*) continue ;;
     esac
+    if [ "$b" -ge 48 ] && [ "$b" -le 57 ] ||
+       { [ "$b" -ge 65 ] && [ "$b" -le 90 ]; } ||
+       { [ "$b" -ge 97 ] && [ "$b" -le 122 ]; } ||
+       [ "$b" -eq 45 ] || [ "$b" -eq 46 ] || [ "$b" -eq 95 ] || [ "$b" -eq 126 ]; then
+      out+=$(printf \\$(printf '%03o' "$b"))
+    else
+      out+=$(printf '%%%02X' "$b")
+    fi
   done
   printf '%s' "$out"
 }
@@ -262,11 +267,14 @@ send_text_bot() {
 send_file_bot() {
   # $1 = file path, $2 = display name, $3 = size (for messages)
   # 300s: a 50 MB upload on a slow uplink needs way more than a minute.
-  local resp desc np
+  local resp desc np safe_name
   np=$(native_path "$1")
+  # ';'/'='/'"' break curl's -F "file=@...;filename=..." parameter syntax;
+  # CR/LF would corrupt the multipart headers themselves.
+  safe_name=$(printf '%s' "$2" | tr -d '\r\n' | sed 's/[;"=\\]/_/g')
   resp=$(tg_call 300 sendDocument \
     -F "chat_id=$USER_ID" \
-    -F "document=@$np;filename=$2") || die "Telegram API request failed (network error)."
+    -F "document=@$np;filename=$safe_name") || die "Telegram API request failed (network error)."
   if tg_ok "$resp"; then
     out "File \"$2\" ($(size_mb "$3") MB) sent to Telegram."
   else
@@ -333,7 +341,10 @@ server_send_with_refresh() {
 server_post_text() {
   # $1 = file with the text
   local resp desc
-  resp=$(server_send_with_refresh server_text_once "$1") || die "Server request failed (network error)."
+  resp=$(server_send_with_refresh server_text_once "$1")
+  if printf '%s' "$resp" | grep -q '"error":"network"'; then
+    die "Server request failed (network error)."
+  fi
   if tg_ok "$resp"; then
     out "Text sent to Telegram via $SERVER_URL (message_id $(tg_message_id "$resp"))."
     return 0
@@ -348,7 +359,10 @@ server_post_text() {
 server_post_file() {
   # $1 = file path, $2 = display name, $3 = size in bytes
   local resp desc
-  resp=$(server_send_with_refresh server_file_once "$1" "$2") || die "Server request failed (network error)."
+  resp=$(server_send_with_refresh server_file_once "$1" "$2")
+  if printf '%s' "$resp" | grep -q '"error":"network"'; then
+    die "Server request failed (network error)."
+  fi
   if tg_ok "$resp"; then
     out "File \"$2\" ($(size_mb "$3") MB) sent to Telegram via $SERVER_URL."
     return 0
@@ -356,7 +370,10 @@ server_post_file() {
   if printf '%s' "$resp" | grep -q '"file_too_large"'; then
     local limit
     limit=$(printf '%s' "$resp" | sed -n 's/.*"max_file_size":\([0-9]*\).*/\1/p')
-    die "The server rejected the file: its own size limit is $((limit / 1024 / 1024)) MB (this is a server-side limit, not the Telegram one)."
+    if [ -n "$limit" ]; then
+      die "The server rejected the file: its own size limit is $((limit / 1024 / 1024)) MB (this is a server-side limit, not the Telegram one)."
+    fi
+    die "The file was rejected as too large (the Telegram bot upload limit is 50 MB)."
   fi
   if resp_is_401 "$resp"; then
     die "The server rejected the token (and the refresh token did not help). Run \`visend setup\` again to get a new one-time code."
@@ -414,14 +431,17 @@ preview() {
 }
 
 count_chars() {
-  # $1 = file; chars (not bytes) when iconv is available
+  # $1 = file; UTF-16 code units when iconv is available (this is exactly how
+  # Telegram counts the 4096 limit: an emoji is 2, not 1). Falls back to a
+  # UTF-32 code point count (an underestimate only when astral chars exist)
+  # and finally to bytes.
   local bytes
   bytes=$(wc -c < "$1" | tr -d ' ')
   if command -v iconv >/dev/null 2>&1; then
-    local chars
-    chars=$(iconv -f UTF-8 -t UTF-32LE < "$1" 2>/dev/null | wc -c | tr -d ' ')
-    if [ -n "$chars" ] && [ "$chars" -gt 0 ] 2>/dev/null; then
-      printf '%s' $((chars / 4))
+    local units
+    units=$(iconv -f UTF-8 -t UTF-16LE < "$1" 2>/dev/null | wc -c | tr -d ' ')
+    if [ -n "$units" ] && [ "$units" -gt 0 ] 2>/dev/null; then
+      printf '%s' $((units / 2))
       return
     fi
   fi
@@ -429,12 +449,28 @@ count_chars() {
 }
 
 truncate_chars() {
-  # truncate_chars IN OUT LIMIT - UTF-8 safe via UTF-32 roundtrip
+  # truncate_chars IN OUT LIMIT - cut at LIMIT UTF-16 code units. A cut that
+  # would split a surrogate pair (a lone high surrogate re-encodes as U+FFFD)
+  # backs off by one unit. Falls back to a byte-wise cut without iconv.
   local in="$1" out="$2" limit="$3"
   if command -v iconv >/dev/null 2>&1; then
-    if iconv -f UTF-8 -t UTF-32LE < "$in" 2>/dev/null | head -c $((limit * 4)) | iconv -f UTF-32LE -t UTF-8 > "$out" 2>/dev/null; then
-      return
+    if iconv -f UTF-8 -t UTF-16LE < "$in" 2>/dev/null | head -c $((limit * 2)) > "$out.u16" 2>/dev/null; then
+      # A cut inside a surrogate pair leaves a lone high surrogate
+      # (0xD800-0xDBFF; little-endian: trailing byte 0xD8-0xDB) - drop it.
+      local last
+      last=$(tail -c 2 "$out.u16" | od -An -tx1 | tr -d ' \n')
+      case "$last" in
+        ??d8|??d9|??da|??db)
+          head -c $((limit * 2 - 2)) "$out.u16" > "$out.u16.cut"
+          mv -f "$out.u16.cut" "$out.u16"
+          ;;
+      esac
+      if iconv -f UTF-16LE -t UTF-8 < "$out.u16" > "$out" 2>/dev/null; then
+        rm -f "$out.u16"
+        return
+      fi
     fi
+    rm -f "$out.u16"
   fi
   head -c "$limit" "$in" > "$out"
 }
@@ -467,6 +503,7 @@ Options:
   --name <name>       file name to use for `visend file`
   --force-as-text     send text longer than 4096 chars as text anyway (it will be cut
                       to the Telegram limit)
+  -V, --version       print the version and exit
   -h, --help          show this help
 
 Flags go after positional arguments: `visend text hello --force-as-text`.
@@ -494,12 +531,20 @@ read_stdin_to() {
 }
 
 cmd_text() {
-  local text_arg="$1" tmp chars detected
+  # Positional args arrive as $@ (possibly containing empty strings).
+  local has_arg=0 text_arg="" tmp chars detected
+  if [ $# -gt 0 ]; then
+    has_arg=1
+    text_arg="$*"
+  fi
   tmp=$(new_tmp)
-  if [ -n "$text_arg" ] && stdin_piped; then
+  if [ "$has_arg" = 1 ] && [ -z "$(printf '%s' "$text_arg" | tr -d '[:space:]')" ]; then
+    die "The text argument is empty. Pass the text to send: \`visend text hello world\`."
+  fi
+  if [ "$has_arg" = 1 ] && stdin_piped; then
     warn "stdin ignored - the text argument takes priority."
   fi
-  if [ -n "$text_arg" ]; then
+  if [ "$has_arg" = 1 ]; then
     printf '%s' "$text_arg" > "$tmp"
   elif stdin_piped; then
     read_stdin_to "$tmp"
@@ -522,7 +567,7 @@ cmd_text() {
       warn "the input is $chars characters; Telegram cuts messages at $TELEGRAM_TEXT_LIMIT characters. Sending the first $TELEGRAM_TEXT_LIMIT (--force-as-text)."
       truncate_chars "$tmp" "$tmp.trunc" "$TELEGRAM_TEXT_LIMIT"
       mv -f "$tmp.trunc" "$tmp"
-      TMPFILES="$TMPFILES $tmp.trunc"
+      TMPFILES+=("$tmp.trunc")
     fi
     send_text "$tmp"
     return
@@ -548,8 +593,10 @@ cmd_file() {
     warn "stdin ignored - the file path takes priority."
   fi
   if [ -n "$path_arg" ]; then
-    [ -f "$path_arg" ] || die "Cannot read \"$path_arg\": no such file."
+    # Directory check first: a directory is "not a file", and the -f error
+    # message would mislead.
     [ -d "$path_arg" ] && die "\"$path_arg\" is a directory. Pass a file path."
+    [ -f "$path_arg" ] || die "Cannot read \"$path_arg\": no such file."
     size=$(file_size "$path_arg")
     name="${OPT_NAME:-$(basename "$path_arg")}"
   elif stdin_piped; then
@@ -573,7 +620,7 @@ cmd_file() {
 }
 
 cmd_settings() {
-  local token_preview
+  # Fully masked: even first/last characters of a secret half-leak it.
   out "Settings file: $CONFIG_FILE"
   if [ "$MODE" = "bot" ]; then out "Mode:          own bot (direct Telegram API)"
   elif [ "$MODE" = "server" ]; then out "Mode:          shared server"
@@ -585,20 +632,17 @@ cmd_settings() {
     out "Server URL:    $SERVER_URL"
   fi
   if [ -n "$BOT_TOKEN" ]; then
-    token_preview="${BOT_TOKEN:0:4}...$(tail4 "$BOT_TOKEN")"
-    out "Bot token:     $token_preview"
+    out "Bot token:     ****"
   else
     out "Bot token:     not set"
   fi
   if [ -n "$SERVER_TOKEN" ]; then
-    token_preview="${SERVER_TOKEN:0:4}...$(tail4 "$SERVER_TOKEN")"
-    out "Server token:  $token_preview"
+    out "Server token:  ****"
   else
     out "Server token:  not set"
   fi
   if [ -n "$SERVER_REFRESH_TOKEN" ]; then
-    token_preview="${SERVER_REFRESH_TOKEN:0:4}...$(tail4 "$SERVER_REFRESH_TOKEN")"
-    out "Refresh token: $token_preview"
+    out "Refresh token: ****"
   else
     out "Refresh token: not set"
   fi
@@ -613,7 +657,7 @@ cmd_forget() {
     die "Aborted."
   fi
   # Everything except the server URL.
-  MODE=""; BOT_TOKEN=""; SERVER_TOKEN=""; USER_ID=""
+  MODE=""; BOT_TOKEN=""; SERVER_TOKEN=""; SERVER_REFRESH_TOKEN=""; USER_ID=""
   save_config
   out "Settings removed ($CONFIG_FILE). Run \`visend setup\` to start over."
 }
@@ -707,6 +751,11 @@ cmd_server_set() {
 
 cmd_server_reset() {
   local status
+  # No-op detection first: don't ask for confirmation on a no-op.
+  if [ "$SERVER_URL" = "$DEFAULT_SERVER_URL" ] && ! grep -q '"server_url"' "$CONFIG_FILE" 2>/dev/null; then
+    out "The server URL is already the default."
+    return 0
+  fi
   out "Reset the server URL to $DEFAULT_SERVER_URL?"
   if ! confirm "Continue?"; then die "Aborted."; fi
   out "Checking $DEFAULT_SERVER_URL ..."
@@ -714,10 +763,6 @@ cmd_server_reset() {
   if ! tg_ok "$status"; then
     warn "the default server did not respond."
     if ! confirm "Reset anyway?"; then die "Aborted."; fi
-  fi
-  if [ "$SERVER_URL" = "$DEFAULT_SERVER_URL" ] && ! grep -q '"server_url"' "$CONFIG_FILE" 2>/dev/null; then
-    out "The server URL is already the default."
-    return 0
   fi
   apply_server_url "$DEFAULT_SERVER_URL"
 }
@@ -791,7 +836,7 @@ handle_409() {
     return 1
   fi
   local resp
-  resp=$(tg_call deleteWebhook -d '{}') || true
+  resp=$(tg_call 20 deleteWebhook -d '{}') || true
   out "Webhook deleted."
   return 0
 }
@@ -803,7 +848,7 @@ bot_setup() {
     die "That does not look like a bot token. Expected format: 123456789:AA..."
   fi
   BOT_TOKEN="$token"
-  resp=$(tg_call getMe -d '{}') || die "Token check (getMe) failed: network error."
+  resp=$(tg_call 20 getMe -d '{}') || die "Token check (getMe) failed: network error."
   if ! tg_ok "$resp"; then
     die "Token check (getMe) failed: $(tg_description "$resp")."
   fi
@@ -881,7 +926,7 @@ bot_setup() {
   local welcome
   welcome=$(new_tmp)
   printf 'visend is set up! Everything you pipe will arrive here.' > "$welcome"
-  resp=$(tg_call sendMessage \
+  resp=$(tg_call 60 sendMessage \
     --data-urlencode "chat_id=$USER_ID" \
     --data-urlencode "text@$welcome") || true
   if tg_ok "$resp"; then
@@ -952,6 +997,10 @@ main() {
         cmd_help
         exit 0
         ;;
+      -V|-v|--version)
+        out "visend $VISEND_VERSION"
+        exit 0
+        ;;
       --) shift; args+=("$@"); break ;;
       -*) die "Unknown flag \"$1\". Run \`visend help\`." ;;
       *) args+=("$1") ;;
@@ -967,14 +1016,13 @@ main() {
       cmd_help
       exit 0
     fi
-  else
-    shift_args=("${args[@]:1}")
   fi
 
-  # Join remaining positionals for text/file.
-  local rest=""
+  # Remaining positionals for text/file (kept as an array so empty-string
+  # arguments survive: `visend text ""` must not silently send stdin).
+  local rest_args=()
   if [ ${#args[@]} -gt 1 ]; then
-    rest="${args[@]:1}"
+    rest_args=("${args[@]:1}")
   fi
 
   case "$cmd" in
@@ -982,7 +1030,7 @@ main() {
       cmd_help
       ;;
     text)
-      cmd_text "$rest"
+      cmd_text ${rest_args[@]+"${rest_args[@]}"}
       ;;
     file)
       cmd_file "${args[1]:-}"

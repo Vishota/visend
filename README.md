@@ -29,6 +29,11 @@ node >= 10), bash+curl, and PowerShell — all sharing one config.
 
 ## Install
 
+> **Status.** The hosted infrastructure — the npm package, the apt/apk
+> repositories, AUR and the shared server — goes live with the first tagged
+> release. Until then, run the implementations straight from a checkout
+> (`nodejs/bin/visend.js`, `bash/visend`, `powershell/visend.ps1`).
+
 ### npm (any OS with node >= 10)
 
 ```sh
@@ -105,7 +110,7 @@ Setup ends with a test message to your chat.
 ```
 visend                                 with piped stdin = `visend text`, else help
 visend text [text...] [--force-as-text]
-visend file [path] [--name <name>]
+visend file [path|-] [--name <name>]
 visend setup
 visend settings
 visend forget [-y|--yes]
@@ -113,25 +118,28 @@ visend server
 visend server set <url> [-y|--yes]
 visend server reset [-y|--yes]
 visend help
+visend --version
 ```
 
 - `ls | visend` — pipe anything as text; binary content is detected and you
-  are asked to confirm (or pointed to `visend` file mode).
+  are asked to confirm (or pointed to `visend file`).
 - Text longer than 4096 characters is sent as `visend.txt` automatically; use
   `--force-as-text` to send it as a message anyway (Telegram will cut it).
 - `visend file` with piped stdin buffers it into a file named `visend.txt`
-  (override with `--name`). With a path argument it sends that file.
-- Files over 50 MB are rejected locally (Telegram bot API limit). A
-  self-hosted server may impose a stricter limit — visend reports it as a
-  server-side limit.
+  (override with `--name`). With a path argument it sends that file;
+  `visend file -` reads the file from stdin. Use `--` to pass an argument
+  that starts with a dash.
+- Files over 50 MB are rejected locally (Telegram bot API limit); piped input
+  is capped at 64 MB. A self-hosted server may impose a stricter limit —
+  visend reports it as a server-side limit.
 - Flags go **after** positional arguments: `visend text hello --force-as-text`.
 - `-y / --yes` answers all confirmation prompts (required in non-interactive
   environments — prompts are read from the terminal, not stdin).
 
-Settings live in `~/.config/visend/config.json` (`%USERPROFILE%` on Windows),
-restricted to your user (chmod 600 / Windows ACL). `visend settings` shows
-them (tokens are masked); `visend forget` wipes everything except the server
-URL.
+Settings live in `~/.config/visend/config.json`
+(`%USERPROFILE%\.config\visend\config.json` on Windows), restricted to your
+user (chmod 600 / Windows ACL). `visend settings` shows them (tokens are
+masked); `visend forget` wipes everything except the server URL.
 
 ## How it works
 
@@ -149,15 +157,21 @@ URL.
   only on your machine.
 - **Server mode** pairs once with a one-time code (issued by the bot on
   `/start`, valid 1 h, 5 wrong attempts burn it) and receives a **token pair**:
-  a 24 h access token and a rotating 180-day refresh token (JWT, HS256, only
-  user_id + type inside). When the access token expires, the CLI refreshes the
-  pair automatically, persists it and retries - you never notice. The server
-  stores no tokens: rotate `SERVER_SECRET` to revoke everything.
+  a 24 h access token and a 180-day refresh token (JWT, HS256, only user_id +
+  type + jti inside). Refresh tokens are single-use and rotate on every
+  exchange; a just-used token still answers idempotently for a short grace
+  window (two parallel CLI runs sharing one config both survive), while a
+  replay beyond it revokes the whole family as a theft signal. When the access
+  token expires, the CLI refreshes the pair automatically, persists it and
+  retries - you never notice. `POST /logout` revokes a user's refresh tokens;
+  rotating `SERVER_SECRET` revokes absolutely everything.
 
 ## Self-hosting the server
 
 The server is a single docker container (Express + jose on node 24), no
-database, no volumes. Get your own bot token from [@BotFather](https://t.me/BotFather), then:
+database; the only state is a small revocation list file (see
+`REVOCATION_FILE` below). Get your own bot token from
+[@BotFather](https://t.me/BotFather), then:
 
 ```sh
 mkdir -p secrets
@@ -187,20 +201,27 @@ Configuration:
 | Setting | How | Notes |
 |---|---|---|
 | Bot token | docker secret `telegram_bot_token` / env `TELEGRAM_BOT_TOKEN` | required |
-| Token signing secret | docker secret `server_secret` / env `SERVER_SECRET` | required; same secret = tokens survive restarts; rotate to revoke all |
+| Token signing secret | docker secret `server_secret` / env `SERVER_SECRET` | required, >= 32 chars (weak secrets are refused at startup); same secret = tokens survive restarts; rotate to revoke all |
 | User allow list | env `ALLOWED_USER_IDS=123,456` | optional; restricts who may pair; garbage in the value refuses to start (fail-closed) |
 | Max file size | env `MAX_FILE_SIZE` (bytes, default 50 MB) | optional; also the early Content-Length gate |
 | Max concurrent uploads | env `MAX_CONCURRENT_UPLOADS` (default 8) | memory bound: auth + declared size are checked before the body is read |
+| Per-user send cap | env `SENDS_PER_MIN_PER_USER` (default 12) | 429 `rate_limited` on /text + /file beyond it |
 | Access token TTL | env `ACCESS_TOKEN_TTL` (default `24h`) | expired access -> 401 `token_expired`; clients auto-refresh |
-| Refresh token TTL | env `REFRESH_TOKEN_TTL` (default `180d`) | refresh rotates on every use |
-| Trust reverse proxy | env `TRUST_PROXY=1` | only then X-Forwarded-For is used for rate limiting |
-| Port | env `PORT` (default 8080) | |
+| Refresh token TTL | env `REFRESH_TOKEN_TTL` (default `180d`) | single-use; rotates on every exchange |
+| Refresh grace window | env `REFRESH_GRACE_MS` (default 60000) | idempotent re-exchange window for parallel runs; replay beyond it revokes the family |
+| Connect rate limit | 10/min per IP | fixed |
+| Refresh rate limit | env `REFRESH_RATE_LIMIT_PER_MIN` (default 30) | per IP |
+| Trust reverse proxy | env `TRUST_PROXY=1` | only then X-Forwarded-For is used for rate limiting; the proxy must append the real client IP, not pass the header through |
+| Revocation list | env `REVOCATION_FILE` (default `/app/data/revoked-users.json`) | persists `POST /logout` and theft-detection revocations across restarts; compose mounts `./data:/app/data` |
+| Port | env `PORT` (default 8080) | the docker healthcheck follows `PORT` |
 
 Endpoints: `GET /status`, `GET /config`, `POST /connect {user_id, code}`,
-`POST /refresh` (Bearer refresh token), `POST /text` and `POST /file?name=...`
+`POST /refresh` (Bearer refresh token), `POST /logout` (Bearer access token,
+revokes the user's refresh tokens), `POST /text` and `POST /file?name=...`
 (Bearer access token, raw body). Auth and the declared Content-Length are
 verified **before** the request body is read, and concurrent uploads are
 capped - anonymous or oversized requests are rejected without buffering.
+Every send is logged (user id, kind, size - never content).
 
 Note: the server consumes bot updates via getUpdates polling, so **exactly one
 instance** may run per bot token (a second poller gets HTTP 409 from Telegram).
@@ -219,17 +240,19 @@ tests/        e2e suites with a mock Telegram API and a mock visend server
 Run the test suites:
 
 ```sh
-node tests/run.js         # node CLI e2e (50 checks)
-node tests/run-bash.js    # bash CLI e2e (31 checks; linux/MSYS)
-node tests/run-server.js  # server integration (35 checks; build server first)
-node tests/run-ps.js      # powershell e2e (24 checks; windows)
+node tests/run.js         # node CLI e2e
+node tests/run-bash.js    # bash CLI e2e (linux/MSYS)
+node tests/run-server.js  # server integration (build server first)
+node tests/run-ps.js      # powershell e2e (windows)
 ```
 
+The same matrix runs on every push via `.github/workflows/ci.yml`.
+
 Releases are tag-driven (`git tag v1.2.3 && git push --tags`): CI lints all
-three platforms, runs the suites on node 10.12/12/16/24 plus a Windows
+three platforms, runs the suites on node 10/12/16/24 plus a Windows
 PowerShell 5.1 job, builds the release directory (tarball, .deb, .apk,
-checksums), publishes the GitHub Release, npm package, apt+apk repositories on
-gh-pages (pool keeps old versions for rollback), AUR package and the docker
-image.
+signed checksums), publishes the GitHub Release, npm package (with
+provenance), apt+apk repositories on gh-pages (pool keeps old versions for
+rollback), AUR package and the docker image.
 
 MIT License — see [LICENSE](LICENSE). [README.RU.md](README.RU.md) — документация на русском.

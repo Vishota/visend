@@ -10,7 +10,8 @@ const HELP = [
   '                                         send text; multiple arguments are joined with',
   '                                         spaces; piped stdin is sent as the text',
   '  visend file [path] [--name <name>]     send a file; with piped stdin sends it as a',
-  '                                         file named visend.txt (or --name)',
+  '                                         file named visend.txt (or --name);',
+  '                                         `visend file -` reads the file from stdin',
   '  visend setup                           pair visend with your Telegram (own bot or',
   '                                         shared server)',
   '  visend settings                        show current settings',
@@ -25,9 +26,11 @@ const HELP = [
   '  --name <name>       file name to use for `visend file`',
   '  --force-as-text     send text longer than 4096 chars as text anyway (it will be cut',
   '                      to the Telegram limit)',
+  '  -v, --version       print the version and exit',
   '  -h, --help          show this help',
   '',
   'Flags go after positional arguments: `visend text hello --force-as-text`.',
+  'Use `--` to send an argument that starts with a dash: `visend text -- "-not a flag"`.',
   '',
   'Examples:',
   '  ls | visend',
@@ -36,7 +39,7 @@ const HELP = [
   '  visend file report.pdf',
   '  cat data.csv | visend file --name data.csv',
   '',
-  'Docs: https://github.com/Vishota/visend',
+  'Docs: https://github.com/vishota/visend',
 ].join('\n');
 
 async function run() {

@@ -15,14 +15,26 @@ function out(line) {
   process.stdout.write(line + '\n');
 }
 
+function warn(line) {
+  process.stderr.write('Warning: ' + line + '\n');
+}
+
 async function chooseMode(serverUrl) {
   let status = null;
   let cfgInfo = null;
+  // Fetched separately: a /status that works with a /config that fails must
+  // still offer pairing (only the bot link is missing), not disable it.
   try {
     status = await serverapi.fetchStatus(serverUrl);
-    cfgInfo = await serverapi.fetchConfig(serverUrl);
   } catch (err) {
     status = null;
+  }
+  if (status) {
+    try {
+      cfgInfo = await serverapi.fetchConfig(serverUrl);
+    } catch (err) {
+      cfgInfo = null;
+    }
   }
   for (;;) {
     out('How do you want to receive your messages?');
@@ -81,7 +93,9 @@ async function setupServer(serverUrl, statusInfo, cfgInfo) {
       if (err.status === 403) throw new VisendError('The code or user id is wrong (or the code expired). Send /start to the bot again and retry.');
       throw new VisendError('Server connect failed: ' + err.message);
     }
-    throw err;
+    // Raw network errors (ECONNRESET, TLS failures) must not dump a stack
+    // trace mid-setup.
+    throw new VisendError('Server connect failed (network error): ' + err.message);
   }
   const cfg = config.load();
   cfg.mode = 'server';
@@ -96,7 +110,7 @@ async function setupServer(serverUrl, statusInfo, cfgInfo) {
     await serverapi.sendText(serverUrl, token, Buffer.from('visend is set up! Everything you pipe will arrive here.', 'utf8'));
     out('Test message sent to your Telegram. Setup complete.');
   } catch (err) {
-    out('Warning: pairing succeeded, but the test message failed: ' + send.describeServerError(err));
+    warn('pairing succeeded, but the test message failed: ' + send.describeServerError(err));
   }
 }
 
@@ -128,7 +142,7 @@ async function waitForStart(token, yes) {
         if (!proceed) return null;
         continue;
       }
-      throw err;
+      throw new VisendError('Checking the bot failed (network error): ' + err.message);
     }
   }
   for (let i = 0; i < first.length; i++) {
@@ -139,8 +153,15 @@ async function waitForStart(token, yes) {
   for (;;) {
     process.stdout.write('.');
     let updates;
+    // Never start a long poll that would outlive the deadline: cap its
+    // timeout to the time that is actually left.
+    const remainingSec = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    if (remainingSec <= 0) {
+      process.stdout.write('\n');
+      return null;
+    }
     try {
-      updates = await telegram.getUpdates(token, lastId + 1, 25);
+      updates = await telegram.getUpdates(token, lastId + 1, Math.min(25, remainingSec));
     } catch (err) {
       if (err instanceof telegram.TelegramError && err.errorCode === 409) {
         process.stdout.write('\n');
@@ -149,7 +170,7 @@ async function waitForStart(token, yes) {
         out('Continuing to wait...');
         continue;
       }
-      throw err;
+      throw new VisendError('Waiting for /start failed (network error): ' + err.message);
     }
     // Ack every batch so updates are never processed twice.
     for (let i = 0; i < updates.length; i++) {
@@ -210,7 +231,7 @@ async function setupBot(yes) {
       userId = found.userId;
     }
   } else {
-    out('Timed out after 120 seconds waiting for /start.');
+    out('Timed out after ' + Math.round(WAIT_LIMIT_MS / 1000) + ' seconds waiting for /start.');
     userId = await tty.askUserId('Enter your user id manually (yours from @userinfobot): ');
   }
   const cfg = config.load();
@@ -223,7 +244,7 @@ async function setupBot(yes) {
     await telegram.sendMessage(token, userId, 'visend is set up! Everything you pipe will arrive here.');
     out('Test message sent to your Telegram. Setup complete.');
   } catch (err) {
-    out('Warning: settings saved, but the test message failed: ' + send.describeTelegramError(err));
+    warn('settings saved, but the test message failed: ' + send.describeTelegramError(err));
   }
 }
 

@@ -15,3 +15,6 @@ packaging/aur/.SRCINFO text eol=lf
 *.md text eol=lf
 *.ps1 text eol=crlf
 *.png binary
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+tsconfig.json text eol=lf

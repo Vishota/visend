@@ -1,0 +1,68 @@
+name: ci
+
+# Continuous integration on every push and PR: the same lint/test matrix the
+# release pipeline gates on, so regressions surface before a tag is cut.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint & test (node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['10', '12', '16', '24']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Syntax check (node --check / bash -n / dispatch)
+        run: |
+          find nodejs -name '*.js' -print0 | xargs -0 -n1 node --check
+          bash -n bash/visend
+          bash -n packaging/visend-dispatch
+      - name: CLI test suite (mock Telegram + mock server)
+        run: node tests/run.js
+      - name: Server typecheck + build (node 24 only)
+        if: matrix.node == '24'
+        working-directory: server
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+      - name: Server integration tests (node 24 only)
+        if: matrix.node == '24'
+        run: node tests/run-server.js
+      - name: Bash CLI e2e (node 24 only)
+        if: matrix.node == '24'
+        run: node tests/run-bash.js
+      - name: PowerShell parse check (node 24 only)
+        if: matrix.node == '24'
+        shell: pwsh
+        run: |
+          $errs = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            "$env:GITHUB_WORKSPACE/powershell/visend.ps1", [ref]$null, [ref]$errs)
+          if ($errs.Count -gt 0) { $errs | ForEach-Object { $_.Message }; exit 1 }
+
+  lint-windows:
+    name: powershell e2e (windows, PS 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: PowerShell CLI e2e (mock Telegram + mock server)
+        run: node tests/run-ps.js

@@ -1,7 +1,7 @@
 {
   "name": "visend-server",
   "version": "1.0.0",
-  "description": "visend is a fast cross-platform tool way to send anything to telegram - shared server component",
+  "description": "visend - a fast cross-platform tool to send anything to Telegram (shared server component)",
   "author": {
     "name": "vishota",
     "email": "vishota@vishota.com"

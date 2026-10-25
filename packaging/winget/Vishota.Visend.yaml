@@ -1,15 +1,17 @@
-# winget manifest template (phase 2).
-# Placeholders (__VERSION__, __SHA256__, __ZIPURL__) are substituted by CI.
-# Requires the portable zip produced by the node SEA/pkg bundling job and a
-# PR to microsoft/winget-pkgs.
+# winget manifest TEMPLATE (phase 2 - not wired to CI yet).
+# Nothing substitutes the placeholders today: a windows bundling job (node
+# SEA/pkg -> visend-<ver>-win-x64.zip) must exist first, and current
+# winget-pkgs policy requires splitting this singleton into the multi-file
+# version/installer/locale manifests when the PR is actually filed.
 #
 # yamllint disable
-Id: vishota.visend
-Version: __VERSION__
+PackageIdentifier: Vishota.Visend
+PackageVersion: __VERSION__
+PackageLocale: en-US
 PackageName: visend
 Publisher: vishota
 License: MIT
-ShortDescription: visend is a fast cross-platform tool way to send anything to telegram
+ShortDescription: visend - a fast cross-platform tool to send anything to Telegram
 PackageUrl: https://github.com/vishota/visend
 Moniker: visend
 Tags:

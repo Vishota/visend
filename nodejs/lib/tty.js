@@ -23,10 +23,10 @@ function openTty() {
   return cachedFd;
 }
 
-function noTty() {
+function noTty(extraAdvice) {
   throw new VisendError(
     'This prompt needs an interactive terminal. ' +
-    'Re-run from a console, or pass -y / --yes to auto-confirm.'
+    'Re-run from a console' + (extraAdvice || ', or pass -y / --yes to auto-confirm') + '.'
   );
 }
 
@@ -51,13 +51,15 @@ function readLineFromFd(fd) {
   }
 }
 
-function prompt(question) {
+// Prompts and their hints go to stderr: stdout may carry the piped payload
+// or be redirected by the user, while the answer still comes from the console.
+function prompt(question, noTtyAdvice) {
   return new Promise(function (resolve) {
     const fd = openTty();
-    if (fd === false) return resolve(noTty());
-    process.stdout.write(question);
+    if (fd === false) return resolve(noTty(noTtyAdvice));
+    process.stderr.write(question);
     if (fd === 'stdin') {
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
       rl.question('', function (answer) {
         rl.close();
         resolve(answer);
@@ -80,18 +82,18 @@ async function confirm(question, yes) {
 
 async function askRequired(question) {
   for (;;) {
-    const answer = await module.exports.prompt(question);
+    const answer = await module.exports.prompt(question, ' (run `visend setup` from a console)');
     if (answer.trim()) return answer.trim();
-    process.stdout.write('Value is required.\n');
+    process.stderr.write('Value is required.\n');
   }
 }
 
 async function askUserId(question) {
   for (;;) {
-    const answer = await module.exports.prompt(question);
+    const answer = await module.exports.prompt(question, ' (run `visend setup` from a console)');
     const trimmed = answer.trim();
     if (/^\d{1,16}$/.test(trimmed)) return Number(trimmed);
-    process.stdout.write('User id must be a number (yours from @userinfobot).\n');
+    process.stderr.write('User id must be a number (yours from @userinfobot).\n');
   }
 }
 

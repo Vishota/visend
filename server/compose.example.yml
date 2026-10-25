@@ -18,6 +18,11 @@ services:
   visend-server:
     image: ghcr.io/vishota/visend-server:latest
     restart: unless-stopped
+    init: true
+    # Peak memory ~ MAX_CONCURRENT_UPLOADS x MAX_FILE_SIZE (bodies are
+    # buffered before forwarding): 8 x 50 MB plus overhead. Give the
+    # container headroom or it will be OOM-killed under load.
+    mem_limit: 768m
     ports:
       - "8080:8080"
     environment:
@@ -26,6 +31,15 @@ services:
       - ALLOWED_USER_IDS=
       # Optional: lower the file size limit (bytes); default 50 MB like Telegram.
       - MAX_FILE_SIZE=52428800
+      # Optional: per-user send cap (requests per minute on /text + /file).
+      # - SENDS_PER_MIN_PER_USER=12
+      # Optional: move the revocation list out of the container. The default
+      # is /app/data/revoked-users.json, persisted via the volume below.
+      # - REVOCATION_FILE=/app/data/revoked-users.json
+    volumes:
+      # Persists the revocation list (POST /logout, theft detection) across
+      # container restarts and image upgrades.
+      - ./data:/app/data
     secrets:
       - telegram_bot_token
       - server_secret

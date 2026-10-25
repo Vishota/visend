@@ -9,6 +9,10 @@ function out(line) {
   process.stdout.write(line + '\n');
 }
 
+function warn(line) {
+  process.stderr.write('Warning: ' + line + '\n');
+}
+
 function humanizeUptime(seconds) {
   const s = Math.max(0, Math.floor(seconds));
   const h = Math.floor(s / 3600);
@@ -43,11 +47,30 @@ async function showStatus() {
 }
 
 function normalizeUrl(raw) {
-  let url = String(raw || '').trim();
-  if (!/^https?:\/\//i.test(url)) {
+  const text = String(raw || '').trim();
+  if (!/^https?:\/\//i.test(text)) {
     throw new VisendError('Invalid URL "' + raw + '": it must start with http:// or https://');
   }
-  return url.replace(/\/+$/, '');
+  let u;
+  try {
+    u = new URL(text);
+  } catch (err) {
+    throw new VisendError('Invalid URL "' + raw + '": ' + err.message);
+  }
+  if (!u.hostname) {
+    throw new VisendError('Invalid URL "' + raw + '": the host part is missing.');
+  }
+  // Things that would silently break every later request to this URL.
+  if (u.username || u.password) {
+    throw new VisendError('Invalid URL "' + raw + '": credentials in the URL are not supported.');
+  }
+  if (u.search || u.hash) {
+    throw new VisendError('Invalid URL "' + raw + '": query strings and #fragments are not supported.');
+  }
+  if (u.pathname.indexOf('//') !== -1) {
+    throw new VisendError('Invalid URL "' + raw + '": empty path segments (//) are not supported.');
+  }
+  return u.origin + u.pathname.replace(/\/+$/, '');
 }
 
 // Persist the new URL; wipe the server token in server mode (the new server
@@ -79,8 +102,8 @@ async function applyServerUrl(newUrl, yes) {
 async function setUrl(rawUrl, yes) {
   const url = normalizeUrl(rawUrl);
   if (/^http:\/\//i.test(url)) {
-    out('Warning: this URL uses plain http:// - your pairing code, token and data will');
-    out('travel over the network unencrypted.');
+    warn('this URL uses plain http:// - your pairing code, token and data will');
+    warn('travel over the network unencrypted.');
     const ok = await tty.confirm('Continue anyway?', yes);
     if (!ok) throw new VisendError('Aborted.');
   }
@@ -95,7 +118,7 @@ async function setUrl(rawUrl, yes) {
   if (online) {
     out('Server is up.');
   } else {
-    out('Warning: the server did not respond.');
+    warn('the server did not respond.');
     const ok = await tty.confirm('Save this URL anyway?', yes);
     if (!ok) throw new VisendError('Aborted.');
   }
@@ -103,6 +126,12 @@ async function setUrl(rawUrl, yes) {
 }
 
 async function reset(yes) {
+  // No-op detection first: don't ask for confirmation on a no-op.
+  const cfgNow = config.load();
+  if (!cfgNow.server_url) {
+    out('The server URL is already the default.');
+    return;
+  }
   out('Reset the server URL to ' + config.DEFAULT_SERVER_URL + '?');
   const ok = await tty.confirm('Continue?', yes);
   if (!ok) throw new VisendError('Aborted.');
@@ -115,15 +144,9 @@ async function reset(yes) {
     online = false;
   }
   if (!online) {
-    out('Warning: the default server did not respond.');
+    warn('the default server did not respond.');
     const ok2 = await tty.confirm('Reset anyway?', yes);
     if (!ok2) throw new VisendError('Aborted.');
-  }
-  const cfg = config.load();
-  const current = config.effectiveServerUrl(cfg);
-  if (current === config.DEFAULT_SERVER_URL && !cfg.server_url) {
-    out('The server URL is already the default.');
-    return;
   }
   await applyServerUrl(config.DEFAULT_SERVER_URL, yes);
 }

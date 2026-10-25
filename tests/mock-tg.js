@@ -26,6 +26,7 @@ function createMockTg(port) {
   let pendingPush = null; // {after, payload}
   let conflictNext = 0; // number of getUpdates calls that answer 409
   let holdSendMs = 0; // delay sendDocument responses (concurrency tests)
+  let rateLimitNext = 0; // number of sendMessage calls that answer 429
   const sent = { messages: [], documents: [], webhook_deleted: 0 };
 
   function maybeDelayedPush() {
@@ -74,9 +75,11 @@ function createMockTg(port) {
         sent.webhook_deleted = 0;
         conflictNext = 0;
         holdSendMs = 0;
+        rateLimitNext = 0;
         return json({ ok: true });
       }
       if (p === '/__409') { conflictNext = Number(u.searchParams.get('n') || '1'); return json({ ok: true }); }
+      if (p === '/__tg429') { rateLimitNext = Number(u.searchParams.get('n') || '1'); return json({ ok: true }); }
       if (p === '/__holdsend') { holdSendMs = Number(u.searchParams.get('ms') || '0'); return json({ ok: true }); }
       return json({ ok: false }, 404);
     }
@@ -126,6 +129,10 @@ function createMockTg(port) {
       req.on('data', function (c) { body += c; });
       req.on('end', function () {
         if (method === 'sendMessage') {
+          if (rateLimitNext > 0) {
+            rateLimitNext--;
+            return json({ ok: false, error_code: 429, description: 'Too Many Requests: retry after 7', parameters: { retry_after: 7 } }, 429);
+          }
           let chatId = null;
           let text = null;
           try {

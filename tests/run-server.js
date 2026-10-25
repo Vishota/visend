@@ -5,6 +5,7 @@
 
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const http = require('http');
 
@@ -12,6 +13,11 @@ const { createMockTg } = require('./mock-tg');
 
 const ROOT = path.join(__dirname, '..');
 const SERVER_ENTRY = path.join(ROOT, 'server', 'dist', 'index.js');
+
+let revSeq = 0;
+function newRevocationFile() {
+  return path.join(os.tmpdir(), 'visend-test-rev-' + process.pid + '-' + (++revSeq) + '.json');
+}
 
 let passed = 0;
 let failed = 0;
@@ -81,10 +87,12 @@ async function main() {
   const server = spawn(process.execPath, [SERVER_ENTRY], {
     env: Object.assign({}, process.env, {
       TELEGRAM_BOT_TOKEN: tg.token,
-      SERVER_SECRET: 'integration-test-secret',
+      SERVER_SECRET: 'integration-test-secret-0123456789abcdef',
       TELEGRAM_API_BASE: 'http://127.0.0.1:' + tg.port,
       PORT: '0',
       MAX_FILE_SIZE: (1024 * 1024).toString(),
+      REFRESH_GRACE_MS: '300',
+      REVOCATION_FILE: newRevocationFile(),
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -168,6 +176,75 @@ async function main() {
   r = await httpJson(base + '/text', 'POST', { Authorization: 'Bearer ' + token }, '');
   ok('empty text 400', r.status === 400);
 
+  // ================== hardening: send limits, 429/413, refresh rotation ==================
+  process.stdout.write('\n== hardening: send limits, 429/413 mapping, logout, refresh rotation ==\n');
+
+  // text above Telegram's 4096-char limit is rejected before Telegram sees it
+  r = await httpJson(base + '/text', 'POST', { Authorization: 'Bearer ' + token, 'Content-Type': 'text/plain' }, new Array(5001).join('a'));
+  ok('text >4096 chars -> 413 text_too_long', r.status === 413 && r.json && r.json.error === 'text_too_long', r.raw);
+
+  // Telegram 429 must surface to the client, not be masked as 502
+  await httpGetJsonMock('http://127.0.0.1:' + tg.port + '/__tg429?n=1');
+  r = await httpJson(base + '/text', 'POST', { Authorization: 'Bearer ' + token, 'Content-Type': 'text/plain' }, 'flood me');
+  ok('telegram 429 -> 429 rate_limited + retry_after',
+    r.status === 429 && r.json && r.json.error === 'rate_limited' && r.json.retry_after === 7, r.raw);
+
+  // per-user send cap (default 12/min): hammer until throttled
+  let sawUser429 = false;
+  for (let i = 0; i < 12 && !sawUser429; i++) {
+    r = await httpJson(base + '/text', 'POST', { Authorization: 'Bearer ' + token, 'Content-Type': 'text/plain' }, 'spam ' + i);
+    if (r.status === 429 && r.json && r.json.error === 'rate_limited') sawUser429 = true;
+  }
+  ok('per-user send rate limit 429', sawUser429, r && r.raw);
+
+  // logout revokes the user's refresh family
+  r = await httpJson(base + '/logout', 'POST', { Authorization: 'Bearer ' + token }, '');
+  ok('logout ok', r.status === 200 && r.json && r.json.ok === true, r.raw);
+  r = await httpJson(base + '/refresh', 'POST', { Authorization: 'Bearer ' + refreshToken }, '');
+  ok('refresh after logout -> 401', r.status === 401, r.raw);
+
+  // fresh pairing helper for user 4242 on server1
+  async function pair4242() {
+    await httpGetJsonMock('http://127.0.0.1:' + tg.port + '/__reset');
+    await httpGetJsonMock('http://127.0.0.1:' + tg.port + '/__push?user_id=4242&text=/start');
+    let c = null;
+    for (let i = 0; i < 40 && !c; i++) {
+      await new Promise(function (res) { setTimeout(res, 250); });
+      const s = await httpGetJsonMock('http://127.0.0.1:' + tg.port + '/__sent');
+      for (const msg of s.messages) {
+        const m2 = /One-time code: ([A-Z0-9]{8})/.exec(msg.text || '');
+        if (m2) c = m2[1];
+      }
+    }
+    return httpJson(base + '/connect', 'POST', { 'Content-Type': 'application/json' }, JSON.stringify({ user_id: 4242, code: c }));
+  }
+
+  let rp = await pair4242();
+  ok('re-pair after logout works', rp.status === 200 && rp.json && rp.json.token, rp.raw);
+  const pairA = { access: rp.json.token, refresh: rp.json.refresh_token };
+
+  // single-use rotation: the active refresh yields a fresh pair
+  r = await httpJson(base + '/refresh', 'POST', { Authorization: 'Bearer ' + pairA.refresh }, '');
+  ok('rotate refresh -> new pair',
+    r.status === 200 && r.json.token && r.json.token !== pairA.access && r.json.refresh_token !== pairA.refresh, r.raw);
+  const pairB = { access: r.json.token, refresh: r.json.refresh_token };
+
+  // immediate replay inside the grace window is idempotent (two parallel
+  // CLI runs sharing one config must both survive)
+  r = await httpJson(base + '/refresh', 'POST', { Authorization: 'Bearer ' + pairA.refresh }, '');
+  ok('grace replay returns the same pair (parallel-run race)',
+    r.status === 200 && r.json.token === pairB.access && r.json.refresh_token === pairB.refresh, r.raw);
+
+  // replay beyond the grace window (REFRESH_GRACE_MS=300 here) = theft signal
+  await new Promise(function (res) { setTimeout(res, 450); });
+  r = await httpJson(base + '/refresh', 'POST', { Authorization: 'Bearer ' + pairA.refresh }, '');
+  ok('replay beyond grace -> 401 (family revoked)', r.status === 401, r.raw);
+  r = await httpJson(base + '/refresh', 'POST', { Authorization: 'Bearer ' + pairB.refresh }, '');
+  ok('revoked family kills the successor too', r.status === 401, r.raw);
+
+  rp = await pair4242();
+  ok('re-pair after family revocation works', rp.status === 200 && rp.json && rp.json.token, rp.raw);
+
   // --- rate limit on /connect: 10/min per IP ---
   let saw429 = false;
   for (let i = 0; i < 15; i++) {
@@ -176,17 +253,26 @@ async function main() {
   }
   ok('connect rate limit 429 after 10/min', saw429);
 
+  // --- rate limit on /refresh: 30/min per IP ---
+  let sawRefresh429 = false;
+  for (let i = 0; i < 35 && !sawRefresh429; i++) {
+    r = await httpJson(base + '/refresh', 'POST', { Authorization: 'Bearer junk-' + i }, '');
+    if (r.status === 429) sawRefresh429 = true;
+  }
+  ok('refresh rate limit 429', sawRefresh429, r && r.raw);
+
   // --- code burn after 5 wrong attempts + allow list + token persistence ---
   // Start the second instance WHILE the first is still polling: two pollers
   // on one bot token is the real 409 scenario.
   const server2 = spawn(process.execPath, [SERVER_ENTRY], {
     env: Object.assign({}, process.env, {
       TELEGRAM_BOT_TOKEN: tg.token,
-      SERVER_SECRET: 'integration-test-secret',
+      SERVER_SECRET: 'integration-test-secret-0123456789abcdef',
       TELEGRAM_API_BASE: 'http://127.0.0.1:' + tg.port,
       ALLOWED_USER_IDS: '555',
       MAX_FILE_SIZE: '52428800',
       PORT: '0',
+      REVOCATION_FILE: newRevocationFile(),
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -338,12 +424,13 @@ async function main() {
   const server3 = spawn(process.execPath, [SERVER_ENTRY], {
     env: Object.assign({}, process.env, {
       TELEGRAM_BOT_TOKEN: tg.token,
-      SERVER_SECRET: 'integration-test-secret',
+      SERVER_SECRET: 'integration-test-secret-0123456789abcdef',
       TELEGRAM_API_BASE: 'http://127.0.0.1:' + tg.port,
       ACCESS_TOKEN_TTL: '1s',
       REFRESH_TOKEN_TTL: '1000d',
       MAX_CONCURRENT_UPLOADS: '1',
       PORT: '0',
+      REVOCATION_FILE: newRevocationFile(),
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -411,10 +498,11 @@ async function main() {
   const server4 = spawn(process.execPath, [SERVER_ENTRY], {
     env: Object.assign({}, process.env, {
       TELEGRAM_BOT_TOKEN: tg.token,
-      SERVER_SECRET: 'integration-test-secret',
+      SERVER_SECRET: 'integration-test-secret-0123456789abcdef',
       TELEGRAM_API_BASE: 'http://127.0.0.1:' + tg.port,
       ALLOWED_USER_IDS: 'abc,def',
       PORT: '0',
+      REVOCATION_FILE: newRevocationFile(),
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -429,6 +517,117 @@ async function main() {
     exit4 !== 'timeout' && exit4 !== 0 && /ALLOWED_USER_IDS/.test(log4),
     'exit=' + exit4 + ' log=' + log4.slice(-200));
   server4.kill();
+
+  // --- short SERVER_SECRET must refuse to start (offline brute-force guard) ---
+  const server5 = spawn(process.execPath, [SERVER_ENTRY], {
+    env: Object.assign({}, process.env, {
+      TELEGRAM_BOT_TOKEN: tg.token,
+      SERVER_SECRET: 'too-short-secret',
+      TELEGRAM_API_BASE: 'http://127.0.0.1:' + tg.port,
+      PORT: '0',
+      REVOCATION_FILE: newRevocationFile(),
+    }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log5 = '';
+  server5.stdout.on('data', function (c) { log5 += c; });
+  server5.stderr.on('data', function (c) { log5 += c; });
+  const exit5 = await new Promise(function (resolve) {
+    server5.on('close', function (code) { resolve(code); });
+    setTimeout(function () { resolve('timeout'); }, 10000);
+  });
+  ok('short SERVER_SECRET refuses to start (fail-closed)',
+    exit5 !== 'timeout' && exit5 !== 0 && /too short/i.test(log5),
+    'exit=' + exit5 + ' log=' + log5.slice(-200));
+  server5.kill();
+
+  // --- garbage PORT must refuse to start (fail-closed config validation) ---
+  const server5b = spawn(process.execPath, [SERVER_ENTRY], {
+    env: Object.assign({}, process.env, {
+      TELEGRAM_BOT_TOKEN: tg.token,
+      SERVER_SECRET: 'integration-test-secret-0123456789abcdef',
+      TELEGRAM_API_BASE: 'http://127.0.0.1:' + tg.port,
+      PORT: 'not-a-port',
+      REVOCATION_FILE: newRevocationFile(),
+    }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log5b = '';
+  server5b.stdout.on('data', function (c) { log5b += c; });
+  server5b.stderr.on('data', function (c) { log5b += c; });
+  const exit5b = await new Promise(function (resolve) {
+    server5b.on('close', function (code) { resolve(code); });
+    setTimeout(function () { resolve('timeout'); }, 10000);
+  });
+  ok('garbage PORT refuses to start (fail-closed)',
+    exit5b !== 'timeout' && exit5b !== 0 && /PORT/.test(log5b),
+    'exit=' + exit5b + ' log=' + log5b.slice(-200));
+  server5b.kill();
+
+  // =================== revocation persists across a restart ===================
+  process.stdout.write('\n== revocation persistence across restart ==\n');
+  const REV_FILE = newRevocationFile();
+  function spawnWithRevFile() {
+    return spawn(process.execPath, [SERVER_ENTRY], {
+      env: Object.assign({}, process.env, {
+        TELEGRAM_BOT_TOKEN: tg.token,
+        SERVER_SECRET: 'integration-test-secret-0123456789abcdef',
+        TELEGRAM_API_BASE: 'http://127.0.0.1:' + tg.port,
+        PORT: '0',
+        REVOCATION_FILE: REV_FILE,
+      }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }
+  async function waitListening(getLog) {
+    return 'http://127.0.0.1:' + await new Promise(function (resolve) {
+      const wait = setInterval(function () {
+        const m = /listening on :(\d+)/.exec(getLog());
+        if (m) { clearInterval(wait); resolve(m[1]); }
+      }, 200);
+      setTimeout(function () { clearInterval(wait); resolve(null); }, 15000);
+    });
+  }
+  async function pairOn(baseUrl, userId) {
+    await httpGetJsonMock('http://127.0.0.1:' + tg.port + '/__reset');
+    await httpGetJsonMock('http://127.0.0.1:' + tg.port + '/__push?user_id=' + userId + '&text=/start');
+    let c = null;
+    for (let i = 0; i < 40 && !c; i++) {
+      await new Promise(function (res) { setTimeout(res, 250); });
+      const s = await httpGetJsonMock('http://127.0.0.1:' + tg.port + '/__sent');
+      for (const msg of s.messages) {
+        const m = /One-time code: ([A-Z0-9]{8})/.exec(msg.text || '');
+        if (m) c = m[1];
+      }
+    }
+    return httpJson(baseUrl + '/connect', 'POST', { 'Content-Type': 'application/json' },
+      JSON.stringify({ user_id: userId, code: c }));
+  }
+
+  const serverA = spawnWithRevFile();
+  let logA = '';
+  serverA.stdout.on('data', function (c) { logA += c; });
+  serverA.stderr.on('data', function (c) { logA += c; });
+  const baseA = await waitListening(function () { return logA; });
+  await waitForServer(baseA + '/status', 10000);
+  let pr = await pairOn(baseA, 888);
+  const revAccess = pr.json && pr.json.token;
+  const revRefresh = pr.json && pr.json.refresh_token;
+  ok('persistence: user 888 paired', pr.status === 200 && revRefresh, pr.raw);
+  let rl = await httpJson(baseA + '/logout', 'POST', { Authorization: 'Bearer ' + revAccess }, '');
+  ok('persistence: logout ok', rl.status === 200, rl.raw);
+  serverA.kill();
+  await new Promise(function (res) { setTimeout(res, 500); });
+
+  const serverB = spawnWithRevFile();
+  let logB = '';
+  serverB.stdout.on('data', function (c) { logB += c; });
+  serverB.stderr.on('data', function (c) { logB += c; });
+  const baseB = await waitListening(function () { return logB; });
+  await waitForServer(baseB + '/status', 10000);
+  let rr2 = await httpJson(baseB + '/refresh', 'POST', { Authorization: 'Bearer ' + revRefresh }, '');
+  ok('logout revocation survives a restart (refresh stays 401)', rr2.status === 401, rr2.raw);
+  serverB.kill();
   tg.server.close();
 
   process.stdout.write('\n================================\n');

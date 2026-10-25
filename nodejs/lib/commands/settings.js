@@ -3,9 +3,8 @@
 const config = require('../config');
 
 function mask(secret) {
-  if (!secret) return 'not set';
-  if (secret.length <= 8) return '****';
-  return secret.slice(0, 4) + '...' + secret.slice(-4);
+  // Fully masked: even first/last characters of a secret half-leak it.
+  return secret ? '****' : 'not set';
 }
 
 async function run() {

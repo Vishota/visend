@@ -2,3 +2,9 @@ node_modules
 dist
 *.log
 .env
+# Local secrets for compose and the persisted revocation list never belong
+# in the build context sent to the daemon.
+secrets
+data
+compose*.yml
+tests

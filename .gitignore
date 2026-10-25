@@ -13,3 +13,6 @@ tests/.tmp/**
 *.log
 .env
 .DS_Store
+
+# server revocation list (local dev)
+data/

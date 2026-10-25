@@ -1,8 +1,14 @@
 import { config, validateConfig } from './config';
 import { CodeStore } from './codes';
 import { buildApp, fetchBotUsername } from './app';
-import { startPolling, setMyCommands, sendMessage, TelegramError } from './telegram';
+import { startPolling, setMyCommands, sendMessage, deleteWebhook, TelegramError } from './telegram';
 import http from 'http';
+
+// Express 4 does not route rejected promises to its error middleware; keep
+// a stray rejection from taking the whole process down.
+process.on('unhandledRejection', (err) => {
+  console.error('[fatal] unhandled rejection:', err);
+});
 
 async function main() {
   const problems = validateConfig();
@@ -29,8 +35,22 @@ async function main() {
     console.log('[startup] allow list: disabled (any Telegram user may pair)');
   }
   console.log(
-    `[startup] tokens: access ${config.accessTokenTtl}, refresh ${config.refreshTokenTtl} (rotating)`
+    `[startup] tokens: access ${config.accessTokenTtl}, refresh ${config.refreshTokenTtl} ` +
+      `(single-use, rotating; POST /logout revokes a user's refresh tokens)`
   );
+  if (config.revocationFile) {
+    console.log(`[startup] revocation list: ${config.revocationFile}`);
+  } else {
+    console.log('[startup] revocation list: disabled (in-memory only, RESET on restart)');
+  }
+
+  // A leftover webhook makes every getUpdates answer 409 forever - drop it
+  // up front (best effort; this server is the bot's only consumer).
+  try {
+    await deleteWebhook();
+  } catch (err) {
+    console.error('[startup] deleteWebhook failed (continuing):', (err as Error).message);
+  }
 
   try {
     await setMyCommands();
@@ -49,7 +69,7 @@ async function main() {
       const { code, expiresAt } = codes.issue(userId);
       const ttlLeft = Math.max(0, expiresAt - Date.now());
       console.log(`[bot] /start from ${userId}: issued code (valid ${humanTtl(ttlLeft)})`);
-      sendSafe(
+      return sendSafe(
         userId,
         `Your user id: ${userId}\n` +
           `One-time code: ${code}\n` +
@@ -58,20 +78,26 @@ async function main() {
       );
     },
     onAnyMessage: (userId) => {
-      sendSafe(userId, `Your user id: ${userId}\nSend /start to get a one-time pairing code for visend.`);
+      return sendSafe(userId, `Your user id: ${userId}\nSend /start to get a one-time pairing code for visend.`);
     },
     onStatus: (userId) => {
       const uptime = Math.floor((Date.now() - startedAt) / 1000);
       const h = Math.floor(uptime / 3600);
       const m = Math.floor((uptime % 3600) / 60);
-      sendSafe(userId, `visend-server is up.\nUptime: ${h}h ${m}m`);
+      return sendSafe(userId, `visend-server is up.\nUptime: ${h}h ${m}m`);
     },
   });
 
-  function sendSafe(userId: number, text: string) {
-    sendMessage(userId, text).catch((err: Error) => {
-      console.error(`[bot] reply to ${userId} failed: ${(err as TelegramError).message}`);
-    });
+  /** Send and log failures; the returned promise never rejects (the polling
+   * loop awaits it before acking the update - a failed delivery is logged
+   * and the user can re-/start, instead of looping redeliveries forever). */
+  function sendSafe(userId: number, text: string): Promise<void> {
+    return sendMessage(userId, text).then(
+      () => undefined,
+      (err: Error) => {
+        console.error(`[bot] reply to ${userId} failed: ${(err as TelegramError).message}`);
+      }
+    );
   }
 
   const app = buildApp({ codes, startedAt, botUsername });

@@ -31,7 +31,14 @@ export class CodeStore {
   /** true = valid code; after 5 wrong attempts the code is burned. */
   verify(userId: number, code: string): 'ok' | 'invalid' | 'expired' | 'burned' | 'not_found' {
     const entry = this.entries.get(userId);
-    if (!entry) return 'not_found';
+    if (!entry) {
+      // Burn the same comparison work as the found-path so "no pending
+      // code" is not timing-distinguishable from "wrong code".
+      const dummy = Buffer.from(ALPHABET.slice(0, 8), 'utf8');
+      const probe = Buffer.from(code, 'utf8');
+      if (dummy.length === probe.length) crypto.timingSafeEqual(dummy, probe);
+      return 'not_found';
+    }
     if (Date.now() > entry.expiresAt) {
       this.entries.delete(userId);
       return 'expired';
@@ -40,7 +47,11 @@ export class CodeStore {
       this.entries.delete(userId);
       return 'burned';
     }
-    if (entry.code !== code) {
+    // timingSafeEqual instead of !== : both strings are same-length
+    // ([A-Z0-9]{8}), so no length padding is needed.
+    const a = Buffer.from(entry.code, 'utf8');
+    const b = Buffer.from(code, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       entry.failedAttempts += 1;
       if (entry.failedAttempts >= config.maxCodeAttempts) {
         this.entries.delete(userId);

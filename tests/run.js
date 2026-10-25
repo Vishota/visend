@@ -102,6 +102,9 @@ async function testBasics() {
   r = await runCli(['--help']);
   ok('--help shows help', r.code === 0 && /Usage:/.test(r.out));
 
+  r = await runCli(['--version']);
+  ok('--version prints the version', r.code === 0 && /^visend \d+\.\d+\.\d+/.test(r.out));
+
   r = await runCli(['server'], { env: {} });
   ok('server shows default URL', r.code === 0 && /visend\.vishota\.com/.test(r.out) && /unreachable|online/.test(r.out));
 }
@@ -122,20 +125,37 @@ async function testBotMode() {
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runCli(['text', 'from arg'], { stdin: 'from stdin' });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('arg wins over stdin + warning', r.code === 0 && /stdin ignored/.test(r.out) && sent.messages.length === 1 && sent.messages[0].text === 'from arg');
+  ok('arg wins over stdin + warning', r.code === 0 && /stdin ignored/.test(r.err) && sent.messages.length === 1 && sent.messages[0].text === 'from arg');
 
   // long text -> file
   const longText = new Array(4200).fill('a').join('');
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runCli(['text'], { stdin: longText });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('>4096 chars sent as visend.txt + warning', r.code === 0 && /4096/.test(r.out) && sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt');
+  ok('>4096 chars sent as visend.txt + warning', r.code === 0 && /4096/.test(r.err) && sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt');
 
   // long text force-as-text -> truncated to 4096
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runCli(['text', '--force-as-text'], { stdin: longText });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('--force-as-text truncates to 4096', r.code === 0 && /cut/.test(r.out) && sent.messages.length === 1 && sent.messages[0].text.length === 4096);
+  ok('--force-as-text truncates to 4096', r.code === 0 && /cut/.test(r.err) && sent.messages.length === 1 && sent.messages[0].text.length === 4096);
+
+  // A multi-byte char straddling the 8192-byte detector sample boundary is
+  // valid UTF-8 text, not binary (regression: cyrillic files were flagged
+  // ~50% of the time). The input is >4096 chars, so it legitimately goes
+  // as a file - the point is that it must NOT hit the binary confirm.
+  const boundaryBuf = Buffer.concat([
+    Buffer.alloc(8191, 0x61),
+    Buffer.from([0xd0, 0xb4]), // "д"
+    Buffer.from(' tail'),
+  ]);
+  await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
+  r = await runCli(['text'], { stdin: boundaryBuf });
+  sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
+  ok('UTF-8 char at the sample boundary is not treated as binary',
+    r.code === 0 && !/binary/i.test(r.err) && !/interactive terminal/.test(r.err) &&
+    sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt',
+    r.out + r.err);
 
   // binary detection
   const binaryBuf = Buffer.concat([Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe]), Buffer.from('garbage')]);
@@ -145,7 +165,7 @@ async function testBotMode() {
 
   r = await runCli(['text', '-y'], { stdin: binaryBuf });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('binary with -y is sent after warning', r.code === 0 && /binary/.test(r.out) && sent.messages.length === 1);
+  ok('binary with -y is sent after warning', r.code === 0 && /binary/.test(r.err) && sent.messages.length === 1);
 
   // files
   const tmpFile = path.join(__dirname, '.tmp', 'sample.bin');
@@ -174,7 +194,17 @@ async function testBotMode() {
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runCli(['file', tmpFile], { stdin: 'ignored' });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('path wins over stdin + warning', r.code === 0 && /stdin ignored/.test(r.out) && sent.documents[0].filename === 'sample.bin');
+  ok('path wins over stdin + warning', r.code === 0 && /stdin ignored/.test(r.err) && sent.documents[0].filename === 'sample.bin');
+
+  // `visend file -` is the conventional "read stdin" idiom
+  await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
+  r = await runCli(['file', '-'], { stdin: 'dash means stdin' });
+  sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
+  ok('file - reads stdin', r.code === 0 && sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt', r.out + r.err);
+
+  // --name followed by a flag is a mistake, not a file name
+  r = await runCli(['file', tmpFile, '--name', '--yes']);
+  ok('--name --yes is rejected with a hint', r.code === 1 && /--name requires a value/.test(r.err), r.err);
 
   // 50MB limit
   const bigFile = path.join(__dirname, '.tmp', 'big.bin');
@@ -189,7 +219,7 @@ async function testBotMode() {
 
   // settings + forget
   r = await runCli(['settings']);
-  ok('settings masks token', r.code === 0 && /own bot/.test(r.out) && !new RegExp(TG.token).test(r.out) && !/TEST_TOKEN/.test(r.out) && /\.\.\./.test(r.out));
+  ok('settings fully masks token', r.code === 0 && /own bot/.test(r.out) && !new RegExp(TG.token).test(r.out) && !/TEST_TOKEN/.test(r.out) && /\*{4}/.test(r.out) && !/\.\.\./.test(r.out));
 
   r = await runCli(['forget', '-y']);
   let cfg = readConfigRaw();
@@ -244,11 +274,11 @@ async function testServerMode() {
   // server set offline + save anyway
   r = await runCli(['server', 'set', 'http://127.0.0.1:9/vi', '-y']);
   cfg = readConfigRaw();
-  ok('server set offline saves anyway with -y + warning', r.code === 0 && /did not respond/.test(r.out) && cfg.server_url === 'http://127.0.0.1:9/vi');
+  ok('server set offline saves anyway with -y + warning', r.code === 0 && /did not respond/.test(r.err) && cfg.server_url === 'http://127.0.0.1:9/vi');
 
   // http:// warning appears even when server online
   r = await runCli(['server', 'set', SRV.url, '-y']);
-  ok('http URL prints unencrypted warning', r.code === 0 && /unencrypted/.test(r.out));
+  ok('http URL prints unencrypted warning', r.code === 0 && /unencrypted/.test(r.err));
 
   // server reset to default
   r = await runCli(['server', 'reset', '-y']);

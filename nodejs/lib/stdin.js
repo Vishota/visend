@@ -15,7 +15,10 @@ function readAll() {
     process.stdin.on('data', function (c) {
       size += c.length;
       if (size > MAX_INPUT_BYTES) {
-        reject(new VisendError('Input exceeds ' + MAX_INPUT_BYTES / (1024 * 1024) + ' MB.'));
+        reject(new VisendError(
+          'Input exceeds ' + MAX_INPUT_BYTES / (1024 * 1024) + ' MB.' +
+          ' Note: Telegram itself accepts files only up to 50 MB.'
+        ));
         process.stdin.destroy();
         return;
       }

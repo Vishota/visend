@@ -2,7 +2,7 @@
 pkgname=visend
 pkgver=__VERSION__
 pkgrel=0
-pkgdesc="visend is a fast cross-platform tool way to send anything to telegram"
+pkgdesc="visend - a fast cross-platform tool to send anything to Telegram"
 url="https://github.com/vishota/visend"
 arch="noarch"
 license="MIT"
@@ -31,4 +31,7 @@ package() {
 	# dispatcher: node >= 16 when available, otherwise bash + curl
 	install -Dm755 "$srcdir"/visend-$pkgver/packaging/visend-dispatch \
 		"$pkgdir"/usr/bin/visend
+
+	install -Dm644 "$srcdir"/visend-$pkgver/LICENSE \
+		"$pkgdir"/usr/share/licenses/visend/LICENSE
 }

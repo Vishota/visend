@@ -109,13 +109,13 @@ async function main() {
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runBash(['text', 'arg wins'], { stdin: 'stdin data' });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('arg wins + warning', r.code === 0 && /stdin ignored/.test(r.out) && sent.messages[0].text === 'arg wins', r.err);
+  ok('arg wins + warning', r.code === 0 && /stdin ignored/.test(r.err) && sent.messages[0].text === 'arg wins', r.out + r.err);
 
   const longText = new Array(4200).fill('a').join('');
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runBash(['text'], { stdin: longText });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('long -> visend.txt', r.code === 0 && sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt' && /4096/.test(r.out), r.err);
+  ok('long -> visend.txt', r.code === 0 && sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt' && /4096/.test(r.err), r.out + r.err);
 
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runBash(['text', '--force-as-text'], { stdin: longText });
@@ -129,7 +129,7 @@ async function main() {
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runBash(['text', '-y'], { stdin: binaryBuf });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('binary -y sends', r.code === 0 && sent.messages.length === 1 && /binary/.test(r.out), r.err);
+  ok('binary -y sends', r.code === 0 && sent.messages.length === 1 && /binary/.test(r.err), r.out + r.err);
 
   const tmpFile = path.join(__dirname, '.tmp', 'bash-sample.bin');
   fs.mkdirSync(path.join(__dirname, '.tmp'), { recursive: true });
@@ -185,17 +185,31 @@ async function main() {
 
   r = await runBash(['server', 'set', 'http://127.0.0.1:9/vi', '-y']);
   cfg = readConfigRaw();
-  ok('server set offline -y', r.code === 0 && /did not respond/.test(r.out) && cfg.server_url === 'http://127.0.0.1:9/vi', r.out + r.err);
+  ok('server set offline -y', r.code === 0 && /did not respond/.test(r.err) && cfg.server_url === 'http://127.0.0.1:9/vi', r.out + r.err);
 
   r = await runBash(['server', 'set', SRV.url, '-y']);
-  ok('http warning', r.code === 0 && /unencrypted/.test(r.out), r.out);
+  ok('http warning', r.code === 0 && /unencrypted/.test(r.err), r.out + r.err);
 
   r = await runBash(['server', 'reset', '-y']);
   cfg = readConfigRaw();
   ok('server reset', r.code === 0 && (cfg.server_url === undefined || cfg.server_url === ''), r.out + r.err);
 
+  // already the default: exits 0 without any confirmation prompt
+  r = await runBash(['server', 'reset']);
+  ok('server reset no-op needs no confirmation', r.code === 0 && /already the default/.test(r.out), r.out + r.err);
+
+  // non-default URL: reset without a tty and without -y must still error
+  writeConfig({ mode: 'server', user_id: 4242, server_token: 't', server_url: 'http://127.0.0.1:9/other' });
   r = await runBash(['server', 'reset']);
   ok('confirm no tty -> error', r.code === 1 && /interactive terminal/.test(r.err), r.err);
+
+  // forget must wipe the WHOLE token pair, refresh token included
+  writeConfig({ mode: 'server', user_id: 4242, server_token: 'acc', server_refresh_token: 'ref', server_url: 'http://example.org' });
+  r = await runBash(['forget', '-y']);
+  cfg = readConfigRaw();
+  ok('forget wipes the refresh token too',
+    r.code === 0 && cfg && cfg.server_token === undefined && cfg.server_refresh_token === undefined,
+    JSON.stringify(cfg));
 
   // --- refresh flow ---
   process.stdout.write('\n== refresh flow ==\n');
@@ -230,6 +244,30 @@ async function main() {
   const src = fs.readFileSync(SCRIPT, 'utf8');
   ok('no negative-offset substring expansion (needs 4.2+)', !/\$\{[A-Za-z_][A-Za-z0-9_]*:[ \t]+-/.test(src));
   ok('no ${var,,}/${var^^} case expansion (needs 4.0+)', !/\$\{[A-Za-z_][A-Za-z0-9_]*[,^]{2}/.test(src));
+
+  // --- regression: every tg_call must pass a numeric timeout (B1) ---
+  process.stdout.write('\n== tg_call discipline ==\n');
+  let badCalls = [];
+  const callRe = /(^|[^A-Za-z0-9_])tg_call(\s+)([^\s]+)/g;
+  let m;
+  while ((m = callRe.exec(src)) !== null) {
+    const arg = m[3];
+    if (arg === '()' || arg === 'TIMEOUT' || /^-?[0-9]+$/.test(arg)) continue;
+    badCalls.push(arg);
+  }
+  ok('every tg_call passes a numeric timeout', badCalls.length === 0, 'offenders: ' + badCalls.join(', '));
+
+  // --- urlencode must be byte-wise (cyrillic file names survive) ---
+  await httpGetJson(SRV.url + '/__reset');
+  writeConfig({ mode: 'server', user_id: 4242, server_token: SRV.token, server_url: SRV.url });
+  r = await runBash(['file', '--name', 'файл.txt'], { stdin: 'cyrillic name content' });
+  srvSent = await httpGetJson(SRV.url + '/__sent');
+  ok('cyrillic --name urlencoded byte-wise and preserved',
+    r.code === 0 && srvSent.files.length === 1 && srvSent.files[0].name === 'файл.txt',
+    r.out + r.err + JSON.stringify(srvSent.files));
+
+  r = await runBash(['--version']);
+  ok('--version prints the version', r.code === 0 && /^visend \d+\.\d+\.\d+/.test(r.out), r.out + r.err);
 
   process.stdout.write('\n================================\n');
   process.stdout.write('bash: passed: ' + passed + ', failed: ' + failed + '\n');

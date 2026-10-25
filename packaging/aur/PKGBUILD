@@ -3,7 +3,7 @@
 pkgname=visend
 pkgver=__VERSION__
 pkgrel=1
-pkgdesc="visend is a fast cross-platform tool way to send anything to telegram"
+pkgdesc="visend - a fast cross-platform tool to send anything to Telegram"
 arch=('any')
 url="https://github.com/vishota/visend"
 license=('MIT')

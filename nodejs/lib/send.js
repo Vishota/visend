@@ -80,6 +80,10 @@ async function rotateTokens(cfg) {
     }
     throw err;
   }
+  if (!pair || !pair.token || !pair.refresh_token) {
+    // Saving an incomplete pair would silently drop the refresh capability.
+    throw new VisendError('The server sent an incomplete token pair. Run `visend setup` again.');
+  }
   cfg.server_token = pair.token;
   cfg.server_refresh_token = pair.refresh_token;
   config.save(cfg);

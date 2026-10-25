@@ -1,5 +1,5 @@
 # visend - send files and text to yourself via Telegram.
-# visend is a fast cross-platform tool way to send anything to telegram.
+# visend is a fast cross-platform tool to send anything to Telegram.
 #
 # Author:  vishota
 # Repo:    https://github.com/vishota/visend
@@ -26,13 +26,15 @@ $script:TelegramFileLimit = 50MB
 $script:AssumeYes = $false
 $script:ForceAsText = $false
 $script:OptName = $null
+$script:Version = '1.0.0'
 
 Add-Type -AssemblyName System.Net.Http | Out-Null
 
 function Write-Out2([string]$Text) { Write-Host $Text }
-function Write-Warn2([string]$Text) { Write-Host "Warning: $Text" }
+# Warnings and errors go to stderr; stdout may be redirected by the user.
+function Write-Warn2([string]$Text) { [Console]::Error.WriteLine("Warning: $Text") }
 function Die([string]$Message) {
-    Write-Host "Error: $Message" -ForegroundColor Red
+    [Console]::Error.WriteLine("Error: $Message")
     exit 1
 }
 
@@ -102,15 +104,25 @@ function Require-Setup([hashtable]$Cfg) {
 # ------------------------------------------------------------------ tty ---
 
 # Read-Host reads from the console even when pipeline input is redirected.
+# In a console-less session it throws - translate that into the same hint
+# the other implementations print instead of a raw exception or a hang.
+function Read-HostSafe([string]$Prompt) {
+    try {
+        return (Read-Host $Prompt)
+    } catch {
+        Die 'This prompt needs an interactive terminal. Re-run from a console, or pass -y / --yes to auto-confirm.'
+    }
+}
+
 function Confirm-Action([string]$Question) {
     if ($script:AssumeYes) { return $true }
-    $reply = Read-Host "$Question [y/N]"
+    $reply = Read-HostSafe "$Question [y/N]"
     return $reply -match '^\s*y(es)?\s*$'
 }
 
 function Read-Required([string]$Question) {
     while ($true) {
-        $v = (Read-Host $Question)
+        $v = (Read-HostSafe $Question)
         if ($v -and $v.Trim()) { return $v.Trim() }
         Write-Host 'Value is required.'
     }
@@ -118,7 +130,7 @@ function Read-Required([string]$Question) {
 
 function Read-UserId([string]$Question) {
     while ($true) {
-        $v = (Read-Host $Question).Trim()
+        $v = (Read-HostSafe $Question).Trim()
         if ($v -match '^\d{1,16}$') { return [long]$v }
         Write-Host 'User id must be a number (yours from @userinfobot).'
     }
@@ -127,10 +139,11 @@ function Read-UserId([string]$Question) {
 # ------------------------------------------------------------------ net ---
 
 function Get-HttpErrorDescription($ErrorRecord) {
-    $result = @{ message = "$($ErrorRecord)"; error = $null; maxFileSize = $null }
+    $result = @{ message = "$($ErrorRecord)"; error = $null; maxFileSize = $null; status = $null }
     try {
         if ($ErrorRecord.Exception.Response) {
             $code = [int]$ErrorRecord.Exception.Response.StatusCode
+            $result.status = $code
             $result.message = "HTTP $code"
             # Invoke-RestMethod usually consumes the stream itself in PS 5.1;
             # ErrorDetails.Message holds the body then.
@@ -221,6 +234,7 @@ function Invoke-ServerSendSafe([string]$Url, [string]$Method, [hashtable]$Header
             error       = $info.error
             message     = $info.message
             maxFileSize = $info.maxFileSize
+            status      = $info.status
         }
     }
 }
@@ -256,13 +270,29 @@ function Test-Is401($SendResult) {
 # --------------------------------------------------------------- content ---
 
 function Test-Binary([byte[]]$Bytes, [ref]$Reason) {
-    $sampleLen = [Math]::Min($Bytes.Length, 8192)
-    for ($i = 0; $i -lt $sampleLen; $i++) {
+    $len = [Math]::Min($Bytes.Length, 8192)
+    for ($i = 0; $i -lt $len; $i++) {
         if ($Bytes[$i] -eq 0) { $Reason.Value = 'contains NUL bytes'; return $true }
+    }
+    if ($Bytes.Length -gt $len) {
+        # A multi-byte char split at the sample edge must not read as
+        # invalid UTF-8: strip the trailing incomplete sequence first.
+        $back = 0
+        while ($back -lt 3 -and ($len - 1 - $back) -ge 0 -and (($Bytes[$len - 1 - $back] -band 0xC0) -eq 0x80)) { $back++ }
+        $leadIdx = $len - 1 - $back
+        if ($leadIdx -ge 0) {
+            $lead = $Bytes[$leadIdx]
+            if ($lead -ge 0xC2 -and $lead -le 0xF4) {
+                $need = 1
+                if ($lead -ge 0xE0) { $need = 2 }
+                if ($lead -ge 0xF0) { $need = 3 }
+                if ($back -lt $need) { $len = $leadIdx }
+            }
+        }
     }
     try {
         $strict = New-Object Text.UTF8Encoding($false, $true)
-        $null = $strict.GetString($Bytes, 0, $sampleLen)
+        $null = $strict.GetString($Bytes, 0, $len)
     } catch {
         $Reason.Value = 'is not valid UTF-8'
         return $true
@@ -385,6 +415,7 @@ Options:
   --name <name>       file name to use for `visend file`
   --force-as-text     send text longer than 4096 chars as text anyway (it will be cut
                       to the Telegram limit)
+  -v, --version       print the version and exit
   -h, --help          show this help
 
 Flags go after positional arguments: `visend text hello --force-as-text`.
@@ -501,9 +532,8 @@ function Cmd-File([string[]]$Positional) {
 }
 
 function Get-Masked([string]$Secret) {
-    if (-not $Secret) { return 'not set' }
-    if ($Secret.Length -le 8) { return '****' }
-    return $Secret.Substring(0, 4) + '...' + $Secret.Substring($Secret.Length - 4)
+    # Fully masked: even first/last characters of a secret half-leak it.
+    if ($Secret) { return '****' } else { return 'not set' }
 }
 
 function Cmd-Settings {
@@ -703,17 +733,26 @@ function Setup-Server([string]$ServerUrl, $SrvCfg) {
     $userId = Read-UserId 'Your user id: '
     $code = (Read-Required 'One-time code: ').ToUpperInvariant()
     Write-Out2 "Connecting to $ServerUrl ..."
-    $resp = Invoke-ServerRequest ($ServerUrl.TrimEnd('/') + '/connect') 'Post' $null ([Text.Encoding]::UTF8.GetBytes((@{ user_id = $userId; code = $code } | ConvertTo-Json -Compress))) 'application/json'
+    $resp = Invoke-ServerSendSafe ($ServerUrl.TrimEnd('/') + '/connect') 'Post' $null ([Text.Encoding]::UTF8.GetBytes((@{ user_id = $userId; code = $code } | ConvertTo-Json -Compress))) 'application/json'
+    if (-not $resp.ok) {
+        # Same specific mapping as the node/bash implementations.
+        if ($resp.error -eq 'code_burned') { Die 'Too many wrong attempts - the code is burned. Send /start to the bot again for a new one.' }
+        if ($resp.error -eq 'not_allowed') { Die 'This server does not accept your user id (the admin restricts who can connect).' }
+        if ($resp.error -eq 'rate_limited') { Die 'The server rate-limited you. Wait a minute and try again.' }
+        if ($resp.status -eq 403) { Die 'The code or user id is wrong (or the code expired). Send /start to the bot again and retry.' }
+        Die "Server connect failed: $($resp.message)"
+    }
+    $respJson = $resp.json
     $cfg = Load-Config
     $cfg['mode'] = 'server'
     $cfg['user_id'] = $userId
-    $cfg['server_token'] = "$($resp.token)"
-    if ($resp.refresh_token) { $cfg['server_refresh_token'] = "$($resp.refresh_token)" } else { $cfg.Remove('server_refresh_token') }
+    $cfg['server_token'] = "$($respJson.token)"
+    if ($respJson.refresh_token) { $cfg['server_refresh_token'] = "$($respJson.refresh_token)" } else { $cfg.Remove('server_refresh_token') }
     $cfg.Remove('bot_token')
     Save-Config $cfg
     Write-Out2 'Paired with the server.'
     try {
-        $null = Invoke-ServerRequest ($ServerUrl.TrimEnd('/') + '/text') 'Post' @{ Authorization = "Bearer $($resp.token)" } ([Text.Encoding]::UTF8.GetBytes('visend is set up! Everything you pipe will arrive here.')) 'text/plain; charset=utf-8'
+        $null = Invoke-ServerRequest ($ServerUrl.TrimEnd('/') + '/text') 'Post' @{ Authorization = "Bearer $($respJson.token)" } ([Text.Encoding]::UTF8.GetBytes('visend is set up! Everything you pipe will arrive here.')) 'text/plain; charset=utf-8'
         Write-Out2 'Test message sent to your Telegram. Setup complete.'
     } catch {
         Write-Warn2 'pairing succeeded, but the test message failed.'
@@ -847,11 +886,13 @@ try {
     if ([Console]::IsInputRedirected) {
         $stream = [Console]::OpenStandardInput()
         $buffer = New-Object byte[] 65536
-        $collected = New-Object System.Collections.Generic.List[byte]
+        # MemoryStream.Write instead of a per-byte List.Add loop: a 50 MB
+        # piped file would otherwise take minutes on PS 5.1.
+        $ms = New-Object IO.MemoryStream
         while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
-            for ($i = 0; $i -lt $read; $i++) { $collected.Add($buffer[$i]) }
+            $ms.Write($buffer, 0, $read)
         }
-        $script:StdinBytes = $collected.ToArray()
+        $script:StdinBytes = $ms.ToArray()
     }
 } catch { }
 
@@ -863,10 +904,17 @@ function Main {
         if ($a -eq '-y' -or $a -eq '--yes') { $script:AssumeYes = $true }
         elseif ($a -eq '--force-as-text') { $script:ForceAsText = $true }
         elseif ($a -eq '-h' -or $a -eq '--help') { Cmd-Help; exit 0 }
+        elseif ($a -eq '-v' -or $a -eq '-V' -or $a -eq '--version') { Write-Out2 "visend $($script:Version)"; exit 0 }
         elseif ($a -eq '--name') {
             if ($i + 1 -ge $argv.Count) { Die '--name requires a value: --name <name>' }
+            $next = "$($argv[$i + 1])"
+            # A following flag is almost certainly a mistake ("--name --yes")
+            # rather than a name starting with a dash; use --name=<value>.
+            if ($next.Length -gt 1 -and $next.StartsWith('-')) {
+                Die '--name requires a value: --name <name> (for a name starting with "-", use --name=<name>)'
+            }
             $i++
-            $script:OptName = "$($argv[$i])"
+            $script:OptName = $next
         }
         elseif ($a -like '--name=*') { $script:OptName = $a.Substring(7) }
         elseif ($a -eq '--') { for ($j = $i + 1; $j -lt $argv.Count; $j++) { $positionals += "$($argv[$j])" }; break }

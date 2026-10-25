@@ -5,6 +5,13 @@ const https = require('https');
 
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
+// Hard ceiling on the WHOLE request (connect + upload + response). The idle
+// socket timeout covers stalls, but a server dribbling one byte every few
+// seconds would otherwise reset the idle timer forever and hang the CLI.
+function totalDeadlineMs(timeoutMs) {
+  return Math.max((timeoutMs || 0) + 60000, 120000);
+}
+
 /**
  * Promise-based request on top of node core http/https modules.
  *
@@ -12,6 +19,8 @@ const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
  *   method    string
  *   headers   object
  *   body      Buffer | string
+ *   parts     Buffer[]  written sequentially instead of one concat'ed body
+ *                      (halves the memory peak for large multipart uploads)
  *   timeoutMs number  idle socket timeout (uploads/long polls keep the
  *                     connection alive, so this must not be an overall cap)
  * }
@@ -19,20 +28,33 @@ const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
  */
 function request(target, opts) {
   opts = opts || {};
+  const deadline = Date.now() + totalDeadlineMs(opts.timeoutMs);
   return new Promise(function (resolve, reject) {
     let u;
     try {
       u = new URL(target);
     } catch (err) {
-      reject(new Error('Invalid URL: ' + target));
+      // The URL may embed the bot token (/bot<token>/...) - never echo it.
+      reject(new Error('Invalid URL: ' + target.replace(/\/bot[^/]+/g, '/bot***')));
       return;
     }
     const lib = u.protocol === 'https:' ? https : http;
     const headers = Object.assign({}, opts.headers);
     let body = opts.body;
     if (body && !Buffer.isBuffer(body)) body = Buffer.from(body);
-    if (body && headers['Content-Length'] === undefined) {
-      headers['Content-Length'] = body.length;
+    if (opts.parts && body) {
+      reject(new Error('opts.body and opts.parts are mutually exclusive'));
+      return;
+    }
+    let length;
+    if (opts.parts) {
+      length = 0;
+      for (let i = 0; i < opts.parts.length; i++) length += opts.parts[i].length;
+    } else if (body) {
+      length = body.length;
+    }
+    if (length !== undefined && headers['Content-Length'] === undefined) {
+      headers['Content-Length'] = length;
     }
     const req = lib.request(
       {
@@ -54,6 +76,11 @@ function request(target, opts) {
             res.destroy(new Error('Response exceeds ' + MAX_RESPONSE_BYTES + ' bytes'));
             return;
           }
+          if (Date.now() > deadline && !aborted) {
+            aborted = true;
+            res.destroy(new Error('Request exceeded the overall time limit (' + Math.round(totalDeadlineMs(opts.timeoutMs) / 1000) + ' s)'));
+            return;
+          }
           chunks.push(c);
         });
         res.on('error', reject);
@@ -69,8 +96,23 @@ function request(target, opts) {
         req.destroy(new Error('Request timed out after ' + opts.timeoutMs + ' ms'));
       });
     }
-    if (body) req.write(body);
-    req.end();
+    // Honor write backpressure: waiting for 'drain' is what actually caps
+    // the in-memory peak for large uploads (the parts array alone would
+    // otherwise all be queued into the socket write buffer at once).
+    (async function () {
+      if (opts.parts) {
+        for (let i = 0; i < opts.parts.length; i++) {
+          if (!req.write(opts.parts[i])) {
+            await new Promise(function (r) { req.once('drain', r); });
+          }
+        }
+      } else if (body) {
+        if (!req.write(body)) {
+          await new Promise(function (r) { req.once('drain', r); });
+        }
+      }
+      req.end();
+    })().catch(reject);
   });
 }
 

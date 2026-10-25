@@ -74,11 +74,12 @@ async function sendDocument(token, chatId, fileBuf, filename) {
     'Content-Type: application/octet-stream\r\n\r\n'
   );
   const tail = Buffer.from('\r\n--' + boundary + '--\r\n');
-  const body = Buffer.concat([head, fileBuf, tail]);
+  // Written sequentially: no head+file+tail concat, so a 50 MB file does
+  // not briefly occupy 100 MB of memory.
   const res = await httpx.request(apiUrl(token, 'sendDocument'), {
     method: 'POST',
     headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary },
-    body: body,
+    parts: [head, fileBuf, tail],
     timeoutMs: 180000,
   });
   const json = httpx.parseJsonBody(res);

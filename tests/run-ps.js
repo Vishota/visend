@@ -101,13 +101,13 @@ async function main() {
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runPs(['text', 'arg wins'], { stdin: 'stdin data' });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('arg wins + warning', r.code === 0 && /stdin ignored/.test(r.out) && sent.messages[0].text === 'arg wins', r.out + r.err);
+  ok('arg wins + warning', r.code === 0 && /stdin ignored/.test(r.out + r.err) && sent.messages[0].text === 'arg wins', r.out + r.err);
 
   const longText = new Array(4200).fill('a').join('');
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runPs(['text'], { stdin: longText });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('long -> visend.txt', r.code === 0 && sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt' && /4096/.test(r.out), r.out + r.err);
+  ok('long -> visend.txt', r.code === 0 && sent.documents.length === 1 && sent.documents[0].filename === 'visend.txt' && /4096/.test(r.out + r.err), r.out + r.err);
 
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runPs(['text', '--force-as-text'], { stdin: longText });
@@ -118,7 +118,7 @@ async function main() {
   await httpGetJson('http://127.0.0.1:' + TG.port + '/__reset');
   r = await runPs(['text', '-y'], { stdin: binaryBuf });
   sent = await httpGetJson('http://127.0.0.1:' + TG.port + '/__sent');
-  ok('binary -y sends after warning', r.code === 0 && sent.messages.length === 1 && /binary/.test(r.out), r.out + r.err);
+  ok('binary -y sends after warning', r.code === 0 && sent.messages.length === 1 && /binary/.test(r.out + r.err), r.out + r.err);
 
   const tmpFile = path.join(__dirname, '.tmp', 'ps-sample.bin');
   fs.mkdirSync(path.join(__dirname, '.tmp'), { recursive: true });
@@ -171,11 +171,31 @@ async function main() {
   mock2.server.close();
 
   r = await runPs(['server', 'set', SRV.url, '-y']);
-  ok('http warning', r.code === 0 && /unencrypted/.test(r.out), r.out + r.err);
+  ok('http warning', r.code === 0 && /unencrypted/.test(r.out + r.err), r.out + r.err);
 
   r = await runPs(['server', 'reset', '-y']);
   cfg2 = JSON.parse(fs.readFileSync(path.join(SANDBOX, '.config', 'visend', 'config.json'), 'utf8'));
   ok('server reset', r.code === 0 && !cfg2.server_url, r.out + r.err);
+
+  // --- UTF-8 char at the detector sample boundary must not read as binary ---
+  // The input is >4096 chars, so it goes as a file - the point is that it
+  // must NOT hit the binary confirm prompt.
+  const boundaryBuf = Buffer.concat([
+    Buffer.alloc(8191, 0x61),
+    Buffer.from([0xd0, 0xb4]), // "д"
+    Buffer.from(' tail'),
+  ]);
+  await httpGetJson(SRV.url + '/__reset');
+  writeConfig({ mode: 'server', user_id: 4242, server_token: SRV.token, server_url: SRV.url });
+  r = await runPs(['text'], { stdin: boundaryBuf });
+  srvSent = await httpGetJson(SRV.url + '/__sent');
+  ok('UTF-8 char at the sample boundary is not treated as binary',
+    r.code === 0 && !/binary/i.test(r.out + r.err) && !/interactive terminal/i.test(r.out + r.err) &&
+    srvSent.files.length === 1 && srvSent.files[0].name === 'visend.txt',
+    r.out + r.err + JSON.stringify(srvSent));
+
+  r = await runPs(['--version']);
+  ok('--version prints the version', r.code === 0 && /visend \d+\.\d+\.\d+/.test(r.out), r.out + r.err);
 
   // --- binary stdin must survive byte-exact (raw copy, no line decoding) ---
   process.stdout.write('\n== raw stdin ==\n');

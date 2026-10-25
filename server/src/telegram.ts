@@ -17,13 +17,18 @@ interface TgResponse<T> {
 }
 
 export class TelegramError extends Error {
-  constructor(message: string, public errorCode?: number) {
+  constructor(message: string, public errorCode?: number, public parameters?: object) {
     super(message);
     this.name = 'TelegramError';
   }
 }
 
-async function call<T>(method: string, payload?: object, timeoutMs = 40000): Promise<T> {
+interface TgErrorParameters {
+  retry_after?: number;
+  [key: string]: unknown;
+}
+
+async function callOnce<T>(method: string, payload: object | undefined, timeoutMs: number): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -33,13 +38,30 @@ async function call<T>(method: string, payload?: object, timeoutMs = 40000): Pro
       body: payload ? JSON.stringify(payload) : undefined,
       signal: controller.signal,
     });
-    const json = (await res.json()) as TgResponse<T>;
+    const json = (await res.json()) as TgResponse<T> & { parameters?: TgErrorParameters };
     if (!json.ok || json.result === undefined) {
-      throw new TelegramError(json.description || `Telegram API ${method} failed`, json.error_code);
+      throw new TelegramError(json.description || `Telegram API ${method} failed`, json.error_code, json.parameters);
     }
     return json.result;
+  } catch (err) {
+    if (err instanceof TelegramError) throw err;
+    if ((err as Error).name === 'AbortError') {
+      throw new TelegramError(`${method} timed out after ${timeoutMs}ms`);
+    }
+    throw err; // network-level; call() decides on a retry
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function call<T>(method: string, payload?: object, timeoutMs = 40000): Promise<T> {
+  try {
+    return await callOnce<T>(method, payload, timeoutMs);
+  } catch (err) {
+    if (err instanceof TelegramError) throw err;
+    // One retry for transient network failures (ECONNRESET, DNS hiccup);
+    // TelegramError (API answered) is never retried.
+    return callOnce<T>(method, payload, timeoutMs);
   }
 }
 
@@ -73,19 +95,29 @@ export async function sendDocument(
   form.append('chat_id', String(chatId));
   const safeName = filename.replace(/[\r\n"]/g, '_');
   form.append('document', new Blob([new Uint8Array(bytes)]), safeName);
+  // 170s, deliberately BELOW the CLI's 180s request timeout: on a very slow
+  // Telegram upload the server's structured error must win the race, not a
+  // raw client-side timeout.
+  const timeoutMs = 170000;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 180000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${config.telegramBase}/bot${config.telegramToken}/sendDocument`, {
       method: 'POST',
       body: form,
       signal: controller.signal,
     });
-    const json = (await res.json()) as TgResponse<{ message_id: number }>;
+    const json = (await res.json()) as TgResponse<{ message_id: number }> & { parameters?: TgErrorParameters };
     if (!json.ok || json.result === undefined) {
-      throw new TelegramError(json.description || 'sendDocument failed', json.error_code);
+      throw new TelegramError(json.description || 'sendDocument failed', json.error_code, json.parameters);
     }
     return json.result;
+  } catch (err) {
+    if (err instanceof TelegramError) throw err;
+    if ((err as Error).name === 'AbortError') {
+      throw new TelegramError(`sendDocument timed out after ${timeoutMs / 1000}s`);
+    }
+    throw new TelegramError(`sendDocument failed: ${(err as Error).message}`);
   } finally {
     clearTimeout(timer);
   }
@@ -116,9 +148,9 @@ export async function deleteWebhook(): Promise<void> {
  * from Telegram, so the server must be the only consumer of the bot.
  */
 export function startPolling(handlers: {
-  onStart: (userId: number) => void;
-  onAnyMessage: (userId: number) => void;
-  onStatus: (userId: number) => void;
+  onStart: (userId: number) => void | Promise<void>;
+  onAnyMessage: (userId: number) => void | Promise<void>;
+  onStatus: (userId: number) => void | Promise<void>;
 }): { stop: () => void } {
   let stopped = false;
   let offset: number | undefined = undefined;
@@ -129,16 +161,24 @@ export function startPolling(handlers: {
       try {
         const updates = await getUpdates(offset, 25);
         for (const update of updates) {
-          offset = update.update_id + 1; // ack every batch
           const message = update.message;
           if (!message || !message.from || !message.text) continue;
           if (message.chat.type !== 'private') continue;
           const userId = message.from.id;
           const command = message.text.split(/\s+/)[0];
-          if (command === '/start') handlers.onStart(userId);
-          else if (command === '/status') handlers.onStatus(userId);
-          else handlers.onAnyMessage(userId);
+          try {
+            // Await the reply so the code delivery actually happens before
+            // the batch is acked below.
+            if (command === '/start') await handlers.onStart(userId);
+            else if (command === '/status') await handlers.onStatus(userId);
+            else await handlers.onAnyMessage(userId);
+          } catch (err) {
+            console.error(`[polling] handler for ${userId} failed:`, (err as Error).message);
+          }
         }
+        // Ack the batch only after it was handled: a crash mid-batch makes
+        // the next start re-fetch these updates (duplicate > lost code).
+        if (updates.length) offset = updates[updates.length - 1].update_id + 1;
       } catch (err) {
         if (stopped) return;
         const code = (err as TelegramError).errorCode;

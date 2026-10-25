@@ -10,15 +10,17 @@ const TELEGRAM_FILE_LIMIT = 50 * 1024 * 1024;
 
 async function run(args, flags) {
   const pathArg = args[0];
+  const fromStdinMarker = pathArg === '-'; // conventional "read stdin" idiom
+  const usePath = pathArg && !fromStdinMarker;
   const hasStdin = stdin.isPiped();
   let buf;
   let name;
 
-  if (pathArg && hasStdin) {
-    process.stdout.write('Warning: stdin ignored - the file path takes priority.\n');
+  if (usePath && hasStdin) {
+    process.stderr.write('Warning: stdin ignored - the file path takes priority.\n');
   }
 
-  if (pathArg) {
+  if (usePath) {
     let st;
     try {
       st = fs.statSync(pathArg);
@@ -27,6 +29,15 @@ async function run(args, flags) {
     }
     if (st.isDirectory()) {
       throw new VisendError('"' + pathArg + '" is a directory. Pass a file path.');
+    }
+    // Check by stat BEFORE reading: a multi-GB file must not be pulled
+    // into memory (and readFileSync would die with a raw RangeError
+    // past ~2 GB) just to be rejected afterwards.
+    if (st.size > TELEGRAM_FILE_LIMIT) {
+      const mb = Math.round(st.size / (1024 * 1024) * 10) / 10;
+      throw new VisendError(
+        'The file is ' + mb + ' MB, but Telegram bots can only send files up to 50 MB.'
+      );
     }
     try {
       buf = fs.readFileSync(pathArg);
