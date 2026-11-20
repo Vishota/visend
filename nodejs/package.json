@@ -1,13 +1,14 @@
 {
-  "name": "visend",
-  "version": "1.0.0",
+  "name": "visendx",
+  "version": "1.0.1",
   "description": "visend - a fast cross-platform tool to send anything to Telegram",
   "author": {
     "name": "vishota",
     "email": "vishota@vishota.com"
   },
   "bin": {
-    "visend": "bin/visend.js"
+    "visend": "bin/visend.js",
+    "visendx": "bin/visend.js"
   },
   "files": [
     "bin",
