@@ -1,4 +1,4 @@
-*still in work currently, has not been published anywhere yet*
+*on npm as [`visendx`](https://www.npmjs.com/package/visendx); the status is in the note under Install*
 
 # visend
 
@@ -31,16 +31,16 @@ node >= 10), bash+curl, and PowerShell — all sharing one config.
 
 ## Install
 
-> **Status.** The hosted infrastructure — the npm package, the apt/apk
-> repositories, AUR and the shared server — goes live with the first tagged
-> release. Until then, run the implementations straight from a checkout
+> **Status.** The npm package is live as [`visendx`](https://www.npmjs.com/package/visendx)
+> (the command is `visend`). The apt/apk repositories and AUR are not live yet.
+> The implementations also run straight from a checkout
 > (`nodejs/bin/visend.js`, `bash/visend`, `powershell/visend.ps1`).
 
 ### npm (any OS with node >= 10)
 
 ```sh
-npx visend            # try it without installing
-npm i -g visend       # install
+npx visendx           # try it without installing
+npm i -g visendx      # install
 ```
 
 ### Debian / Ubuntu (apt repository)
@@ -75,7 +75,7 @@ yay -S visend        # or any AUR helper
 
 Today, three ways work:
 
-- **npm** (with node installed): `npm i -g visend` or `npx visend`.
+- **npm** (with node installed): `npm i -g visendx` or `npx visendx`.
 - **PowerShell script** (no node needed): download
   [powershell/visend.ps1](powershell/visend.ps1), run
   `visend.ps1 text "hello"`; native pipes (`type file.log | visend.ps1 file`)
